@@ -26,7 +26,7 @@
     {
       "description": "Hold npm in its own approval-gated branch: packageManager, devEngines, the baseline spec, and the toolchain check pin the exact reviewed release",
       "matchManagers": ["npm"],
-      "matchDepTypes": ["packageManager"],
+      "matchDepTypes": ["packageManager", "devEngines.packageManager"],
       "groupName": "npm package manager",
       "groupSlug": "npm-package-manager",
       "dependencyDashboardApproval": true
