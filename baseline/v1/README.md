@@ -48,6 +48,10 @@ example `exit`, `exec`, `command`, `builtin`, `eval`, `return`, `.`, `source`, `
 or change what later segments run. Ordinary programs run as child processes and cannot.
 Echoed or argument-bearing references do not count.
 
+The lockfile must use version 3 or 4. npm 12 writes version 4 when a project uses
+`patchedDependencies` or package extensions, so that older npm clients stop instead of
+dropping the patches.
+
 ## Profiles
 
 - `stock-static`: App Router applications with `output: "export"` and a static-artifact
