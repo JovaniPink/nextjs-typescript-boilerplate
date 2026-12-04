@@ -28,6 +28,6 @@ jobs:
           persist-credentials: false
 
       - name: Verify pinned baseline and scheduled currency
-        uses: JovaniPink/nextjs-typescript-boilerplate/baseline/v1@4defc1dbe949e6c3032c0160684340586b12cc36
+        uses: JovaniPink/nextjs-typescript-boilerplate/baseline/v1@3a0d56c9564bd4b715ffc2a1b571b43fe1392757
         with:
           check-latest: ${{ github.event_name == 'schedule' }}
