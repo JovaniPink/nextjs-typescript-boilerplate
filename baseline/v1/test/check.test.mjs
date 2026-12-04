@@ -411,6 +411,40 @@ test("allows stronger product-specific gates", async () => {
   assert.equal((await verify(root)).passed, true);
 });
 
+test("accepts only the lockfile versions npm 12 writes", async () => {
+  const root = await makeRepository("stock-server");
+  const lockPath = join(root, "package-lock.json");
+  const lockfile = JSON.parse(await readFile(lockPath, "utf8"));
+
+  for (const lockfileVersion of [3, 4]) {
+    await writeJson(lockPath, { ...lockfile, lockfileVersion });
+    assert.equal((await verify(root)).passed, true);
+  }
+  for (const lockfileVersion of [2, 5, "4", null]) {
+    await writeJson(lockPath, { ...lockfile, lockfileVersion });
+    const report = await verify(root);
+    assert.ok(
+      report.failures.some((finding) => finding.ruleId === "package-manager-integrity"),
+    );
+  }
+
+  // Version 4 must not weaken the install-script policy.
+  await writeJson(lockPath, {
+    lockfileVersion: 4,
+    packages: {
+      "node_modules/unreviewed-native-package": {
+        version: "1.0.0",
+        hasInstallScript: true,
+      },
+    },
+  });
+  const report = await verify(root);
+  assert.deepEqual(
+    report.failures.map((finding) => finding.ruleId),
+    ["install-script-policy"],
+  );
+});
+
 test("requires a decision for every locked install-script package", async () => {
   const root = await makeRepository("stock-server");
   const packagePath = join(root, "package.json");
