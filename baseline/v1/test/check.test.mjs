@@ -45,14 +45,14 @@ function basePackage() {
       "audit:dependencies": "npm audit --audit-level=high",
     },
     dependencies: {
-      next: "16.3.6",
+      next: "16.4.6",
       react: "19.3.0",
       "react-dom": "19.3.0",
     },
     devDependencies: {
       "@typescript/native": "npm:typescript@7.0.2",
-      eslint: "10.11.0",
-      "eslint-config-next": "16.3.6",
+      eslint: "9.39.5",
+      "eslint-config-next": "16.4.6",
       typescript: "6.0.3",
     },
   };
@@ -61,7 +61,7 @@ function basePackage() {
 function manifest(profile, nextApps = ["."]) {
   return {
     schemaVersion: "nextjs-baseline.manifest.v1",
-    baselineVersion: "1.1.0",
+    baselineVersion: "1.1.2",
     profile,
     projectRoot: ".",
     nextApps,
@@ -159,11 +159,11 @@ async function makeRepository(profile) {
     await addApp(root, "apps/web", appPackage);
   } else if (profile === "vinext") {
     const vinext = basePackage();
-    vinext.dependencies.next = "16.3.6";
+    vinext.dependencies.next = "16.4.6";
     vinext.dependencies.vinext = "1.0.0-beta.6";
     vinext.devDependencies.typescript = "6.0.3";
     vinext.devDependencies.eslint = "9.39.5";
-    vinext.devDependencies["eslint-config-next"] = "16.3.6";
+    vinext.devDependencies["eslint-config-next"] = "16.4.6";
     delete vinext.scripts["toolchain:check"];
     delete vinext.scripts["typecheck:compat"];
     vinext.scripts.dev = "vite";
@@ -230,7 +230,7 @@ test("rejects a manifest pinned to a different baseline version", async () => {
   await writeJson(join(root, ".github", "nextjs-baseline.json"), value);
   await assert.rejects(
     () => verify(root),
-    /pins 1\.0\.0 but this action implements 1\.1\.0/u,
+    /pins 1\.0\.0 but this action implements 1\.1\.2/u,
   );
 });
 
@@ -379,7 +379,7 @@ test("an ESLint exception cannot hide framework-version drift", async () => {
   const root = await makeRepository("stock-server");
   const packagePath = join(root, "package.json");
   const pkg = JSON.parse(await readFile(packagePath, "utf8"));
-  pkg.devDependencies.eslint = "9.39.5";
+  pkg.devDependencies.eslint = "10.11.0";
   await writeJson(packagePath, pkg);
   const manifestPath = join(root, ".github", "nextjs-baseline.json");
   const value = manifest("stock-server");
@@ -409,6 +409,40 @@ test("allows stronger product-specific gates", async () => {
   pkg.scripts["test-all"] += " && npm run product:evidence";
   await writeJson(path, pkg);
   assert.equal((await verify(root)).passed, true);
+});
+
+test("accepts only the lockfile versions npm 12 writes", async () => {
+  const root = await makeRepository("stock-server");
+  const lockPath = join(root, "package-lock.json");
+  const lockfile = JSON.parse(await readFile(lockPath, "utf8"));
+
+  for (const lockfileVersion of [3, 4]) {
+    await writeJson(lockPath, { ...lockfile, lockfileVersion });
+    assert.equal((await verify(root)).passed, true);
+  }
+  for (const lockfileVersion of [2, 5, "4", null]) {
+    await writeJson(lockPath, { ...lockfile, lockfileVersion });
+    const report = await verify(root);
+    assert.ok(
+      report.failures.some((finding) => finding.ruleId === "package-manager-integrity"),
+    );
+  }
+
+  // Version 4 must not weaken the install-script policy.
+  await writeJson(lockPath, {
+    lockfileVersion: 4,
+    packages: {
+      "node_modules/unreviewed-native-package": {
+        version: "1.0.0",
+        hasInstallScript: true,
+      },
+    },
+  });
+  const report = await verify(root);
+  assert.deepEqual(
+    report.failures.map((finding) => finding.ruleId),
+    ["install-script-policy"],
+  );
 });
 
 test("requires a decision for every locked install-script package", async () => {

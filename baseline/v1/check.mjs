@@ -807,8 +807,10 @@ export async function checkRepository({
         20 * 1024 * 1024,
         "package-lock.json",
       );
+      // npm 12 writes version 4 instead of 3 when a project uses
+      // patchedDependencies or package extensions. The fields read here match.
       lockfileValid =
-        lockfile.lockfileVersion === 3 && isPlainObject(lockfile.packages);
+        [3, 4].includes(lockfile.lockfileVersion) && isPlainObject(lockfile.packages);
       if (lockfileValid) lockedPackages = lockfile.packages;
     } catch {
       lockfileValid = false;
@@ -817,7 +819,7 @@ export async function checkRepository({
   record(
     "package-manager-integrity",
     lockfileValid,
-    "package-lock.json must use lockfileVersion 3",
+    "package-lock.json must use lockfileVersion 3 or 4",
   );
 
   record(
