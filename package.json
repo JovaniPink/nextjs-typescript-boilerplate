@@ -60,15 +60,18 @@
     "test": "jest --watchman=false",
     "test:watch": "jest --watch --watchman=false",
     "test:ci": "jest --runInBand --coverage --watchman=false",
-    "test-all": "corepack npm run format:check && corepack npm run lint && corepack npm run baseline:test && corepack npm run baseline:check && corepack npm run starter:check && corepack npm run toolchain:check && corepack npm run typecheck && corepack npm run typecheck:compat && corepack npm run test:ci && corepack npm run build",
+    "test-all": "corepack npm run format:check && corepack npm run lint && corepack npm run baseline:test && corepack npm run baseline:check && corepack npm run starter:check && corepack npm run toolchain:check && corepack npm run typecheck && corepack npm run typecheck:compat && corepack npm run test:ci && corepack npm run build && corepack npm run knowledge:check",
     "audit:production": "corepack npm audit --omit=dev --audit-level=high",
     "audit:dependencies": "corepack npm audit --audit-level=high",
-    "prepare": "node scripts/prepare.mjs"
+    "prepare": "node scripts/prepare.mjs",
+    "knowledge:check": "node scripts/knowledge-contract.mjs --check",
+    "knowledge:sync": "node scripts/knowledge-contract.mjs --sync"
   },
   "dependencies": {
     "next": "16.4.6",
     "react": "19.3.0",
-    "react-dom": "19.3.0"
+    "react-dom": "19.3.0",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@eslint/compat": "2.1.1",
