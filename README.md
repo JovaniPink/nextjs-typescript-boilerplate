@@ -177,7 +177,11 @@ corepack npm run audit:dependencies
 CI uses the lockfile through the integrity-pinned npm release and executes the same
 repository gate. The install-script inventory must have no unreviewed entries. Major
 dependency updates remain approval-gated because framework, compiler, and lint majors
-need compatibility review rather than automatic merging.
+need compatibility review rather than automatic merging. `audit:production` always runs
+strict `npm audit --omit=dev` with zero exceptions; `audit:dependencies` runs the
+fail-closed, time-bounded dev-only policy in `scripts/audit-dependencies.mjs` and
+`scripts/audit-exceptions.json` and fails closed on expiry, scope drift, staleness,
+compatible upstream fixes, or any production/unlisted high or critical advisory.
 
 For a multi-stage production image, build the application with development dependencies
 available, then install or copy only the runtime graph into the final stage. Running

@@ -26,8 +26,40 @@ const manifestKeys = new Set([
 const exceptionKeys = new Set(["ruleId", "reason", "issueUrl", "reviewAfter"]);
 const safePathPattern = /^(?:\.|[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*)$/u;
 const shellFragmentPattern = /(?:\$\(|`|&&|\|\||[;<>]|\r|\n)/u;
+const strictAuditPattern = /^(?:corepack )?npm audit(?:\s+[A-Za-z0-9._=/-]+)*$/u;
+const auditPolicyScriptPattern = /^node (?:\.\/)?scripts\/audit-dependencies\.mjs$/u;
 const issuePattern = /^https:\/\/github\.com\/[^/]+\/[^/]+\/issues\/[1-9][0-9]*$/u;
 const semanticVersionPattern = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/u;
+
+function hasOmitDevFlag(script) {
+  return /(?:^|\s)--omit=dev(?:\s|$)|(?:^|\s)--omit\s+dev(?:\s|$)/u.test(script);
+}
+
+function hasWeakAuditLevel(script) {
+  return /(?:^|\s)--audit-level(?:=|\s+)(?:critical|none)(?:\s|$)/u.test(script);
+}
+
+function isStrictProductionAuditScript(script) {
+  const trimmed = script.trim();
+  return (
+    strictAuditPattern.test(trimmed) &&
+    hasOmitDevFlag(trimmed) &&
+    !hasWeakAuditLevel(trimmed)
+  );
+}
+
+function isStrictDependencyAuditScript(script) {
+  const trimmed = script.trim();
+  return (
+    strictAuditPattern.test(trimmed) &&
+    !hasOmitDevFlag(trimmed) &&
+    !hasWeakAuditLevel(trimmed)
+  );
+}
+
+function isDependencyAuditPolicyScript(script) {
+  return auditPolicyScriptPattern.test(script.trim());
+}
 
 export class BaselineInputError extends Error {}
 
@@ -871,6 +903,50 @@ export async function checkRepository({
       "quality-scripts",
       typeof scripts[scriptName] === "string" && scripts[scriptName].trim().length > 0,
       `scripts.${scriptName} is required`,
+    );
+  }
+  const auditProductionScript = scripts["audit:production"];
+  if (
+    typeof auditProductionScript === "string" &&
+    auditProductionScript.trim().length > 0
+  ) {
+    record(
+      "quality-scripts",
+      isStrictProductionAuditScript(auditProductionScript),
+      "scripts.audit:production must run strict npm audit with --omit=dev and no shell bypass or exception wrapper",
+    );
+  }
+  const auditDependenciesScript = scripts["audit:dependencies"];
+  if (
+    typeof auditDependenciesScript === "string" &&
+    auditDependenciesScript.trim().length > 0
+  ) {
+    let auditDependenciesValid = isStrictDependencyAuditScript(auditDependenciesScript);
+    if (
+      !auditDependenciesValid &&
+      isDependencyAuditPolicyScript(auditDependenciesScript)
+    ) {
+      try {
+        const policyScriptPath = await resolveWithin(
+          packageControlRoot,
+          "scripts/audit-dependencies.mjs",
+          "scripts/audit-dependencies.mjs",
+        );
+        auditDependenciesValid = (await stat(policyScriptPath)).isFile();
+      } catch (error) {
+        if (
+          error instanceof BaselineInputError &&
+          /outside the repository/u.test(error.message)
+        ) {
+          throw error;
+        }
+        auditDependenciesValid = false;
+      }
+    }
+    record(
+      "quality-scripts",
+      auditDependenciesValid,
+      "scripts.audit:dependencies must run strict npm audit (without --omit=dev) or node scripts/audit-dependencies.mjs with that file committed",
     );
   }
   if (profile.requiresDualTypeScript) {

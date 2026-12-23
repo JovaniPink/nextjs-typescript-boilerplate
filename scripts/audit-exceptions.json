@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "exceptions": [
+    {
+      "advisory": "GHSA-wp8c-jm64-5g84",
+      "package": "parse5",
+      "severity": "high",
+      "devOnly": true,
+      "directDependency": "jest-environment-jsdom",
+      "allowedPackages": ["parse5", "jsdom", "@types/jsdom", "jest-environment-jsdom"],
+      "reviewedOn": "2026-12-23",
+      "reviewAfter": "2027-02-21",
+      "reason": "Upstream-blocked in jest-environment-jsdom -> jsdom / @types/jsdom -> parse5@7.3.0; dev-only Jest test environment with zero production reachability. Revisit once jest-environment-jsdom adopts jsdom >= 28 / parse5 >= 8.1.1."
+    }
+  ]
+}
