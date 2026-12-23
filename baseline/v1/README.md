@@ -52,6 +52,12 @@ The lockfile must use version 3 or 4. npm 12 writes version 4 when a project use
 `patchedDependencies` or package extensions, so that older npm clients stop instead of
 dropping the patches.
 
+`scripts.audit:production` must remain a strict `npm audit` command with `--omit=dev`
+and no shell bypass or exception wrapper. `scripts.audit:dependencies` accepts either a
+strict `npm audit` command (without `--omit=dev`) or
+`node scripts/audit-dependencies.mjs` when that fail-closed policy script is committed
+inside the Node package control root.
+
 ## Profiles
 
 - `stock-static`: App Router applications with `output: "export"` and a static-artifact

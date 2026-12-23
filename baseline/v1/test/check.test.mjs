@@ -1048,3 +1048,73 @@ test("runs the checker when invoked through a symlinked path", async () => {
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /Next\.js baseline input rejected/u);
 });
+
+test("accepts strict npm audit and committed audit-dependencies policy scripts", async () => {
+  const strictRoot = await makeRepository("stock-server");
+  await withPackage(strictRoot, (pkg) => {
+    pkg.scripts["audit:production"] =
+      "corepack npm audit --omit=dev --audit-level=high";
+    pkg.scripts["audit:dependencies"] = "corepack npm audit --audit-level=high";
+  });
+  assert.equal((await verify(strictRoot)).passed, true);
+
+  const policyRoot = await makeRepository("stock-server");
+  await withPackage(policyRoot, (pkg) => {
+    pkg.scripts["audit:dependencies"] = "node scripts/audit-dependencies.mjs";
+  });
+  assert.ok(
+    (await failingRules(policyRoot)).has("quality-scripts"),
+    "missing scripts/audit-dependencies.mjs must fail",
+  );
+  await mkdir(join(policyRoot, "scripts"), { recursive: true });
+  await writeFile(
+    join(policyRoot, "scripts", "audit-dependencies.mjs"),
+    "// policy gate fixture\n",
+  );
+  assert.equal((await verify(policyRoot)).passed, true);
+
+  for (const [label, change] of [
+    [
+      "production audit bypass",
+      (s) => (s["audit:production"] = "corepack npm audit --omit=dev || true"),
+    ],
+    [
+      "production audit exception wrapper",
+      (s) => (s["audit:production"] = "node scripts/audit-dependencies.mjs"),
+    ],
+    [
+      "production audit missing --omit=dev",
+      (s) => (s["audit:production"] = "corepack npm audit --audit-level=high"),
+    ],
+    [
+      "production audit weakened to critical",
+      (s) =>
+        (s["audit:production"] =
+          "corepack npm audit --omit=dev --audit-level=critical"),
+    ],
+    [
+      "dependency audit bypass",
+      (s) =>
+        (s["audit:dependencies"] = "corepack npm audit --audit-level=high || true"),
+    ],
+    [
+      "dependency audit weakened to none",
+      (s) => (s["audit:dependencies"] = "corepack npm audit --audit-level=none"),
+    ],
+    [
+      "dependency audit omitting dev dependencies",
+      (s) =>
+        (s["audit:dependencies"] = "corepack npm audit --omit=dev --audit-level=high"),
+    ],
+    ["dependency audit noop", (s) => (s["audit:dependencies"] = "echo skipped")],
+  ]) {
+    const root = await makeRepository("stock-server");
+    await mkdir(join(root, "scripts"), { recursive: true });
+    await writeFile(
+      join(root, "scripts", "audit-dependencies.mjs"),
+      "// policy gate fixture\n",
+    );
+    await withPackage(root, (pkg) => change(pkg.scripts));
+    assert.ok((await failingRules(root)).has("quality-scripts"), label);
+  }
+});
