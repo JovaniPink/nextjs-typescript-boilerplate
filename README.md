@@ -11,7 +11,7 @@ deployment provider.
 - Strict TypeScript with a TypeScript 7 native CLI check and a TypeScript 6
   compatibility check
 - Tailwind CSS 4 with CSS-first theme tokens
-- ESLint 10 flat config and Prettier 3
+- ESLint 9 flat config and Prettier 3
 - Jest 30, Testing Library, semantic component tests, and a route-handler contract test
 - One complete `test-all` quality gate for local work and CI
 - GitHub Actions on Node 22 and Node 24
@@ -33,9 +33,9 @@ deployment provider.
 - [Corepack](https://github.com/nodejs/corepack#readme), bundled with both supported
   Node LTS lines
 
-The repository includes an `.nvmrc` for the oldest supported runtime. CI validates both
-Node 22 and Node 24. `package.json` pins npm 12.0.2 with an integrity digest and uses
-npm's
+The repository includes an `.nvmrc` pinned to the Node 24 LTS line, while local and CI
+validation cover both Node 22 and Node 24. `package.json` pins npm 12.0.2 with an
+integrity digest and uses npm's
 [`devEngines`](https://docs.npmjs.com/cli/v12/configuring-npm/package-json/#devengines)
 contract to reject unsupported Node versions. A package-manager mismatch warns during
 bootstrap because some managed build hosts must use their bundled npm once to install
@@ -70,13 +70,13 @@ the installed compiler majors, commands, and automation policy together.
 
 ### ESLint compatibility boundary
 
-ESLint 10 runs through ESLint's official compatibility utility while the plugins bundled
-by `eslint-config-next` still use rule APIs removed in ESLint 10 and declare peer
-support only through ESLint 9. The compatibility wrapper preserves the complete React,
-hooks, import, accessibility, Next.js, and TypeScript rule configuration; it is not a
-suppression and does not rewrite peer metadata. Clean installs will continue to report
-the upstream peer-range mismatch until those packages publish native ESLint 10 support.
-Track removal of this transition layer in
+`package.json` and `baseline/v1/spec.json` currently pin ESLint `9.39.5` so the baseline
+matches the peer ranges declared by the plugins bundled with `eslint-config-next`.
+`eslint.config.mjs` retains ESLint's official `@eslint/compat` (`fixupConfigRules`)
+wrapper around the Next.js flat configuration; it preserves the complete React, hooks,
+import, accessibility, Next.js, and TypeScript rule set without suppressing diagnostics
+or rewriting peer metadata. Track removal of this compatibility layer and future ESLint
+10 adoption in
 [issue #211](https://github.com/JovaniPink/nextjs-typescript-boilerplate/issues/211).
 
 Git hooks follow the same contract: pre-commit runs the already-installed `lint-staged`
@@ -201,9 +201,9 @@ Renovate holds those packages in two approval-gated groups, `npm package manager
 A spec-only change fails this repository's own `baseline:check` (and a package-manager
 change also fails `toolchain:check`) until `package.json` matches, so land the spec,
 dependency, and lockfile bump together in one pull request: approve the matching group
-on the dependency dashboard, then add the `baseline/v1/spec.json`, `latest.json`, and
-any hard-coded pin changes to that branch, or submit one coordinated manual pull
-request.
+on the dependency dashboard, then add the `baseline/v1/spec.json`,
+`baseline/v1/latest.json`, and any hard-coded pin changes to that branch, or submit one
+coordinated manual pull request.
 
 ## License
 
