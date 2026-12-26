@@ -26,7 +26,9 @@ export function linesWithoutComments(text) {
 }
 
 function indent(line) {
-  return line.length - line.trimStart().length;
+  let count = 0;
+  while (count < line.length && line[count] === " ") count += 1;
+  return count;
 }
 
 export function blocks(lines, sequence = false) {
@@ -38,6 +40,7 @@ export function blocks(lines, sequence = false) {
   const starts = lines.flatMap((line, index) =>
     indent(line) === depth ? [index] : [],
   );
+  if (starts.some((index) => lines[index][depth] === "\t")) return [];
   if (sequence && starts.some((index) => !lines[index].trimStart().startsWith("- ")))
     return [];
   return starts.map((start, index) => {
@@ -46,7 +49,7 @@ export function blocks(lines, sequence = false) {
       body[0] = body[0].slice(0, depth) + "  " + body[0].slice(depth + 2);
       return { value: "", body };
     }
-    const match = /^\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_.-]+)):\s*(.*)$/u.exec(
+    const match = /^\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_.-]+))\s*:\s*(.*)$/u.exec(
       body[0],
     );
     return {
@@ -57,49 +60,202 @@ export function blocks(lines, sequence = false) {
   });
 }
 
-export function field(block, key) {
+// Parse a YAML mapping block strictly. Duplicate keys, YAML merge keys (`<<:`),
+// tab indentation, or unparseable entries fail closed by returning null so
+// negative security guards (`!field(...)`) can never pass on malformed input.
+export function mappingEntries(block) {
   if (!block || block.value !== "") return null;
-  const matches = blocks(block.body).filter((entry) => entry.key === key);
-  return matches.length === 1 ? matches[0] : null;
+  if (block.body.some((line) => /^\t/u.test(line) || /^\s*<<\s*:/u.test(line))) {
+    return null;
+  }
+  if (block.body.length === 0) return [];
+  const entries = blocks(block.body);
+  if (entries.length === 0) return null;
+  const seen = new Set();
+  for (const entry of entries) {
+    if (!entry.key || seen.has(entry.key)) return null;
+    seen.add(entry.key);
+  }
+  return entries;
+}
+
+export function field(block, key) {
+  const entries = mappingEntries(block);
+  if (!entries) return null;
+  return entries.find((entry) => entry.key === key) ?? null;
 }
 
 export function items(block) {
   return block?.value === "" ? blocks(block.body, true) : [];
 }
 
+function parseFlowList(value) {
+  if (!/^\[.*\]$/u.test(value)) return null;
+  const inner = value.slice(1, -1);
+  if (inner.trim().length === 0) return [];
+
+  const result = [];
+  let current = "";
+  let quote = null;
+  let wasQuoted = false;
+  let closedQuote = false;
+  let hasToken = false;
+
+  const pushCurrent = () => {
+    if (!hasToken) return false;
+    result.push(wasQuoted ? current : current.trim());
+    current = "";
+    wasQuoted = false;
+    closedQuote = false;
+    hasToken = false;
+    return true;
+  };
+
+  for (let index = 0; index < inner.length; index += 1) {
+    const ch = inner[index];
+    const next = inner[index + 1];
+
+    if (quote === "'") {
+      if (ch === "'" && next === "'") {
+        current += "'";
+        index += 1;
+      } else if (ch === "'") {
+        quote = null;
+        closedQuote = true;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+
+    if (quote === '"') {
+      if (ch === "\\") {
+        if (next === undefined) return null;
+        current += next;
+        index += 1;
+      } else if (ch === '"') {
+        quote = null;
+        closedQuote = true;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+
+    if (ch === "[" || ch === "]" || ch === "{" || ch === "}") return null;
+
+    if (ch === ",") {
+      if (!pushCurrent()) return null;
+      continue;
+    }
+
+    if (ch === "'" || ch === '"') {
+      if (hasToken || closedQuote) return null;
+      quote = ch;
+      wasQuoted = true;
+      hasToken = true;
+      continue;
+    }
+
+    if (/\s/u.test(ch)) {
+      if (hasToken && !closedQuote) current += ch;
+      continue;
+    }
+
+    if (closedQuote) return null;
+    current += ch;
+    hasToken = true;
+  }
+
+  if (quote !== null || !pushCurrent()) return null;
+  return result;
+}
+
+function parseList(block) {
+  if (!block) return null;
+  if (/^\[.*\]$/u.test(block.value ?? "")) {
+    return parseFlowList(block.value);
+  }
+  if (block.value !== "") return null;
+  if (block.body.some((line) => /^[ \t]*\t/u.test(line))) return null;
+  if (block.body.length === 0) return [];
+  const depth = indent(block.body[0]);
+  const result = [];
+  for (const line of block.body) {
+    if (indent(line) !== depth) return null;
+    const match = /^\s*-\s+(.+)$/u.exec(line);
+    if (!match) return null;
+    const raw = match[1].trim();
+    if (raw.startsWith('"') || raw.startsWith("'")) {
+      const q = raw[0];
+      if (raw.length < 2 || !raw.endsWith(q)) return null;
+      result.push(raw.slice(1, -1));
+    } else {
+      if (/[:[\]{}]/u.test(raw)) return null;
+      result.push(raw);
+    }
+  }
+  return result;
+}
+
 export function list(block) {
-  if (!block) return [];
-  if (/^\[.*\]$/u.test(block.value ?? ""))
-    return block.value
-      .slice(1, -1)
-      .split(",")
-      .map((value) => unquote(value.trim()));
-  if (block.value === "" && block.body.every((line) => /^\s*-\s+[^:]+$/u.test(line)))
-    return block.body.map((line) => unquote(line.trim().slice(2).trim()));
-  return [];
+  return parseList(block) ?? [];
 }
 
 export function unconditional(block) {
-  return (
-    !block.body.some((line) => /^\s*<<:/u.test(line)) &&
-    !field(block, "if") &&
-    (!field(block, "continue-on-error") ||
-      field(block, "continue-on-error").value === "false")
-  );
+  const entries = mappingEntries(block);
+  if (!entries) return false;
+  const ifField = entries.find((entry) => entry.key === "if");
+  const continueField = entries.find((entry) => entry.key === "continue-on-error");
+  return !ifField && (!continueField || continueField.value === "false");
+}
+
+export function unconditionalNeeds(job, jobsByName, visiting = new Set()) {
+  const entries = mappingEntries(job);
+  if (!entries) return false;
+  const needs = entries.find((entry) => entry.key === "needs");
+  if (!needs) return true;
+  const required =
+    needs.value !== "" && !needs.value.startsWith("[")
+      ? [needs.value]
+      : parseList(needs);
+  if (!required || required.length === 0) return false;
+  for (const targetName of required) {
+    if (
+      !/^[A-Za-z_][A-Za-z0-9_-]*$/u.test(targetName) ||
+      visiting.has(targetName) ||
+      !jobsByName.has(targetName)
+    ) {
+      return false;
+    }
+    const targetJob = jobsByName.get(targetName);
+    if (!unconditional(targetJob)) return false;
+    visiting.add(targetName);
+    if (!unconditionalNeeds(targetJob, jobsByName, visiting)) return false;
+    visiting.delete(targetName);
+  }
+  return true;
 }
 
 function runsInDefaultShell(block) {
   // A custom shell (for example `bash {0}`) or working directory changes what a
   // gate line proves, so neither a step nor its job or workflow defaults may set one.
+  const entries = mappingEntries(block);
+  if (!entries) return false;
+  const defaults = entries.find((entry) => entry.key === "defaults");
+  if (defaults && (!mappingEntries(defaults) || field(defaults, "run"))) {
+    return false;
+  }
   return (
-    !field(block, "shell") &&
-    !field(block, "working-directory") &&
-    !field(field(block, "defaults"), "run")
+    !entries.some((entry) => entry.key === "shell") &&
+    !entries.some((entry) => entry.key === "working-directory")
   );
 }
 
 function runCommands(step) {
-  if (!unconditional(step) || !runsInDefaultShell(step)) return [];
+  if (!unconditional(step) || !runsInDefaultShell(step) || field(step, "uses")) {
+    return [];
+  }
   const run = field(step, "run");
   if (!run) return [];
   // Literal block scalars keep one command per line; folded scalars join lines.
@@ -117,22 +273,20 @@ function runCommands(step) {
     : [];
 }
 
-function hasOnly(block, keys) {
-  return blocks(block.body).every((entry) => keys.includes(entry.key));
-}
-
 // GitHub evaluates branch filters in order and the last matching pattern wins, so
 // a later negative pattern can exclude main after a positive entry included it.
-// Only a literal `main` proves inclusion. A negative pattern using `?` or `+`
-// (whose GitHub meaning differs from a path glob) is assumed to exclude main.
+// Only a literal `main` proves inclusion. A negative pattern using unsupported
+// metacharacters (`?`, `+`, `{`, `\`, `(`) is assumed to exclude main.
 function branchesIncludeMain(block) {
   if (!block) return true;
+  const patterns = parseList(block);
+  if (!patterns || patterns.length === 0) return false;
   let included = false;
-  for (const pattern of list(block)) {
+  for (const pattern of patterns) {
     if (pattern === "main") included = true;
     else if (
       pattern.startsWith("!") &&
-      (/[?+]/u.test(pattern) || matchesGlob("main", pattern.slice(1)))
+      (/[?+{\\(]/u.test(pattern) || matchesGlob("main", pattern.slice(1)))
     )
       included = false;
   }
@@ -140,22 +294,31 @@ function branchesIncludeMain(block) {
 }
 
 function triggersEveryMainChange(events) {
-  const listed = list(events);
+  if (!events) return false;
+  const listed = parseList(events);
+  if (listed !== null) {
+    return listed.includes("push") && listed.includes("pull_request");
+  }
+  if (!mappingEntries(events)) return false;
   const push = field(events, "push");
   const pullRequest = field(events, "pull_request");
-  const pushCovered = push
-    ? push.value === "" &&
-      hasOnly(push, ["branches"]) &&
-      branchesIncludeMain(field(push, "branches"))
-    : listed.includes("push");
-  const types = field(pullRequest, "types");
-  const branches = field(pullRequest, "branches");
-  const pullRequestCovered = pullRequest
-    ? pullRequest.value === "" &&
-      hasOnly(pullRequest, ["branches", "types"]) &&
-      branchesIncludeMain(branches) &&
-      (!types || ["opened", "synchronize"].every((type) => list(types).includes(type)))
-    : listed.includes("pull_request");
+  const pushEntries = push ? mappingEntries(push) : null;
+  const pushCovered = Boolean(
+    pushEntries &&
+    pushEntries.every((entry) => entry.key === "branches") &&
+    branchesIncludeMain(field(push, "branches")),
+  );
+  const prEntries = pullRequest ? mappingEntries(pullRequest) : null;
+  const types = prEntries ? field(pullRequest, "types") : null;
+  const typesList = types ? parseList(types) : null;
+  const pullRequestCovered = Boolean(
+    prEntries &&
+    prEntries.every((entry) => entry.key === "branches" || entry.key === "types") &&
+    branchesIncludeMain(field(pullRequest, "branches")) &&
+    (!types ||
+      (typesList !== null &&
+        ["opened", "synchronize"].every((type) => typesList.includes(type)))),
+  );
   return pushCovered && pullRequestCovered;
 }
 
@@ -164,37 +327,78 @@ function nodeVersions(job, steps) {
     /^actions\/setup-node@[\w.-]+$/u.test(field(step, "uses")?.value ?? ""),
   );
   if (setup.length !== 1 || !unconditional(setup[0])) return [];
-  const value = field(field(setup[0], "with"), "node-version")?.value ?? "";
+  const withBlock = field(setup[0], "with");
+  if (!mappingEntries(withBlock)) return [];
+  const value = field(withBlock, "node-version")?.value ?? "";
   if (/^\d+(?:\.\d+){0,2}$/u.test(value)) return [value];
   const reference = /^\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}$/u.exec(value);
   if (!reference) return [];
-  const matrix = field(field(job, "strategy"), "matrix");
-  if (!matrix || matrix.value !== "" || field(matrix, "exclude")) return [];
-  const axis = field(matrix, reference[1]);
-  const include = field(matrix, "include");
-  // Include-only matrices support paired Node/Python coverage. Mixed expansion
-  // semantics are intentionally not inferred by this read-only declaration gate.
-  if (axis && include) return [];
-  const values = axis
-    ? list(axis)
-    : items(include).map((entry) => field(entry, reference[1])?.value ?? "");
-  return values.every((version) => /^\d+(?:\.\d+){0,2}$/u.test(version)) ? values : [];
+  const strategy = field(job, "strategy");
+  const matrix = field(strategy, "matrix");
+  const matrixEntries = mappingEntries(matrix);
+  if (!matrixEntries || matrixEntries.length === 0) return [];
+  if (matrixEntries.some((entry) => entry.key === "exclude")) return [];
+  const include = matrixEntries.find((entry) => entry.key === "include");
+  if (include) {
+    // Include-only matrices support paired Node/Python coverage. Mixed expansion
+    // semantics are intentionally not inferred by this read-only declaration gate.
+    if (matrixEntries.length !== 1) return [];
+    const includeItems = items(include);
+    if (includeItems.length === 0) return [];
+    const values = [];
+    for (const entry of includeItems) {
+      if (!mappingEntries(entry)) return [];
+      const version = field(entry, reference[1])?.value ?? "";
+      if (!/^\d+(?:\.\d+){0,2}$/u.test(version)) return [];
+      values.push(version);
+    }
+    return values;
+  }
+  const axis = matrixEntries.find((entry) => entry.key === reference[1]);
+  if (!axis) return [];
+  for (const entry of matrixEntries) {
+    const axisValues = parseList(entry);
+    if (
+      !axisValues ||
+      axisValues.length === 0 ||
+      axisValues.some((item) => item.includes("${{"))
+    ) {
+      return [];
+    }
+  }
+  const values = parseList(axis);
+  return values &&
+    values.length > 0 &&
+    values.every((version) => /^\d+(?:\.\d+){0,2}$/u.test(version))
+    ? values
+    : [];
 }
 
 export function hasCompleteCiCoverage(workflows, auditScripts) {
   const covered = new Set();
   for (const text of workflows) {
     const workflow = { value: "", body: linesWithoutComments(text) };
+    if (!mappingEntries(workflow)) continue;
     if (!triggersEveryMainChange(field(workflow, "on"))) continue;
     if (!runsInDefaultShell(workflow)) continue;
-    const jobs = field(workflow, "jobs");
-    if (!jobs || jobs.value !== "") continue;
-    for (const job of blocks(jobs.body)) {
-      if (!unconditional(job) || !runsInDefaultShell(job)) continue;
+    const jobEntries = mappingEntries(field(workflow, "jobs"));
+    if (!jobEntries) continue;
+    const jobsByName = new Map(jobEntries.map((job) => [job.key, job]));
+    for (const job of jobEntries) {
+      if (
+        !unconditional(job) ||
+        !runsInDefaultShell(job) ||
+        field(job, "uses") ||
+        !unconditionalNeeds(job, jobsByName)
+      ) {
+        continue;
+      }
       const steps = items(field(job, "steps"));
+      if (steps.length === 0 || steps.some((step) => !mappingEntries(step))) continue;
       const setupIndex = steps.findIndex((step) =>
         /^actions\/setup-node@[\w.-]+$/u.test(field(step, "uses")?.value ?? ""),
       );
+      if (setupIndex === -1) continue;
       const commands = steps.slice(setupIndex + 1).flatMap(runCommands);
       if (
         ![
