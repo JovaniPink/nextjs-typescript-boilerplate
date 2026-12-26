@@ -18,6 +18,7 @@ import {
   items,
   linesWithoutComments,
   mappingEntries,
+  scalar,
   unconditional,
   unconditionalNeeds,
 } from "./workflow-coverage.mjs";
@@ -779,7 +780,7 @@ const baselineActionPattern =
 const scheduledCurrencyExpression = "${{ github.event_name == 'schedule' }}";
 
 function stepUses(step, pattern) {
-  return pattern.test(field(step, "uses")?.value ?? "");
+  return pattern.test(scalar(field(step, "uses")) ?? "");
 }
 
 // Every property must be proven inside one parsed workflow; comments and text
@@ -794,11 +795,14 @@ export function hasBaselineWorkflow(text) {
   const permissionEntries = mappingEntries(permissions);
   if (
     !items(schedule).some(
-      (entry) => mappingEntries(entry) && field(entry, "cron")?.value,
+      (entry) => mappingEntries(entry) && scalar(field(entry, "cron")),
     ) ||
     !permissionEntries ||
-    field(permissions, "contents")?.value !== "read" ||
-    permissionEntries.some((entry) => entry.value !== "read" && entry.value !== "none")
+    scalar(field(permissions, "contents")) !== "read" ||
+    permissionEntries.some((entry) => {
+      const level = scalar(entry);
+      return level !== "read" && level !== "none";
+    })
   )
     return false;
   const jobEntries = mappingEntries(field(workflow, "jobs"));
@@ -818,7 +822,7 @@ export function hasBaselineWorkflow(text) {
       const withBlock = field(step, "with");
       return (
         mappingEntries(withBlock) !== null &&
-        field(withBlock, "check-latest")?.value === scheduledCurrencyExpression
+        scalar(field(withBlock, "check-latest")) === scheduledCurrencyExpression
       );
     });
     if (actionIndex <= 0) return false;
@@ -834,7 +838,7 @@ export function hasBaselineWorkflow(text) {
         return (
           unconditional(step) &&
           mappingEntries(withBlock) !== null &&
-          field(withBlock, "persist-credentials")?.value === "false"
+          scalar(field(withBlock, "persist-credentials")) === "false"
         );
       })
     );

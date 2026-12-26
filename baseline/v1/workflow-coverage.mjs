@@ -40,6 +40,7 @@ export function blocks(lines, sequence = false) {
   const starts = lines.flatMap((line, index) =>
     indent(line) === depth ? [index] : [],
   );
+  if (starts[0] !== 0) return [];
   if (starts.some((index) => lines[index][depth] === "\t")) return [];
   if (sequence && starts.some((index) => !lines[index].trimStart().startsWith("- ")))
     return [];
@@ -61,7 +62,8 @@ export function blocks(lines, sequence = false) {
 }
 
 // Parse a YAML mapping block strictly. Duplicate keys, YAML merge keys (`<<:`),
-// tab indentation, or unparseable entries fail closed by returning null so
+// tab indentation, leading over-indented lines, multiline plain-scalar
+// continuations, or unparseable entries fail closed by returning null so
 // negative security guards (`!field(...)`) can never pass on malformed input.
 export function mappingEntries(block) {
   if (!block || block.value !== "") return null;
@@ -74,9 +76,23 @@ export function mappingEntries(block) {
   const seen = new Set();
   for (const entry of entries) {
     if (!entry.key || seen.has(entry.key)) return null;
+    if (
+      entry.value !== "" &&
+      entry.body.length > 0 &&
+      !/^[>|]/u.test(entry.value ?? "")
+    ) {
+      return null;
+    }
     seen.add(entry.key);
   }
   return entries;
+}
+
+// Read a single-line scalar value strictly; block scalars and multiline
+// continuations have non-empty bodies and fail closed by returning null.
+export function scalar(entry) {
+  if (!entry || entry.value === null || entry.body.length > 0) return null;
+  return entry.value;
 }
 
 export function field(block, key) {
@@ -174,7 +190,7 @@ function parseFlowList(value) {
 function parseList(block) {
   if (!block) return null;
   if (/^\[.*\]$/u.test(block.value ?? "")) {
-    return parseFlowList(block.value);
+    return block.body.length === 0 ? parseFlowList(block.value) : null;
   }
   if (block.value !== "") return null;
   if (block.body.some((line) => /^[ \t]*\t/u.test(line))) return null;
@@ -207,7 +223,7 @@ export function unconditional(block) {
   if (!entries) return false;
   const ifField = entries.find((entry) => entry.key === "if");
   const continueField = entries.find((entry) => entry.key === "continue-on-error");
-  return !ifField && (!continueField || continueField.value === "false");
+  return !ifField && (!continueField || scalar(continueField) === "false");
 }
 
 export function unconditionalNeeds(job, jobsByName, visiting = new Set()) {
@@ -215,10 +231,9 @@ export function unconditionalNeeds(job, jobsByName, visiting = new Set()) {
   if (!entries) return false;
   const needs = entries.find((entry) => entry.key === "needs");
   if (!needs) return true;
+  const singleNeed = scalar(needs);
   const required =
-    needs.value !== "" && !needs.value.startsWith("[")
-      ? [needs.value]
-      : parseList(needs);
+    singleNeed && !singleNeed.startsWith("[") ? [singleNeed] : parseList(needs);
   if (!required || required.length === 0) return false;
   for (const targetName of required) {
     if (
@@ -258,10 +273,11 @@ function runCommands(step) {
   }
   const run = field(step, "run");
   if (!run) return [];
-  // Literal block scalars keep one command per line; folded scalars join lines.
+  // Literal block scalars keep one command per line; folded scalars and
+  // multiline plain-scalar continuations fail closed.
   const commands = /^\|[-+]?$/u.test(run.value ?? "")
     ? run.body.map((line) => line.trim())
-    : /^[>|]/u.test(run.value ?? "")
+    : /^[>|]/u.test(run.value ?? "") || run.body.length > 0
       ? []
       : [run.value];
   // Count executable gate lines, never echoed text, shell branches, or comments.
@@ -324,12 +340,12 @@ function triggersEveryMainChange(events) {
 
 function nodeVersions(job, steps) {
   const setup = steps.filter((step) =>
-    /^actions\/setup-node@[\w.-]+$/u.test(field(step, "uses")?.value ?? ""),
+    /^actions\/setup-node@[\w.-]+$/u.test(scalar(field(step, "uses")) ?? ""),
   );
   if (setup.length !== 1 || !unconditional(setup[0])) return [];
   const withBlock = field(setup[0], "with");
   if (!mappingEntries(withBlock)) return [];
-  const value = field(withBlock, "node-version")?.value ?? "";
+  const value = scalar(field(withBlock, "node-version")) ?? "";
   if (/^\d+(?:\.\d+){0,2}$/u.test(value)) return [value];
   const reference = /^\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}$/u.exec(value);
   if (!reference) return [];
@@ -348,7 +364,7 @@ function nodeVersions(job, steps) {
     const values = [];
     for (const entry of includeItems) {
       if (!mappingEntries(entry)) return [];
-      const version = field(entry, reference[1])?.value ?? "";
+      const version = scalar(field(entry, reference[1])) ?? "";
       if (!/^\d+(?:\.\d+){0,2}$/u.test(version)) return [];
       values.push(version);
     }
@@ -396,7 +412,7 @@ export function hasCompleteCiCoverage(workflows, auditScripts) {
       const steps = items(field(job, "steps"));
       if (steps.length === 0 || steps.some((step) => !mappingEntries(step))) continue;
       const setupIndex = steps.findIndex((step) =>
-        /^actions\/setup-node@[\w.-]+$/u.test(field(step, "uses")?.value ?? ""),
+        /^actions\/setup-node@[\w.-]+$/u.test(scalar(field(step, "uses")) ?? ""),
       );
       if (setupIndex === -1) continue;
       const commands = steps.slice(setupIndex + 1).flatMap(runCommands);

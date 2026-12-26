@@ -1309,6 +1309,49 @@ test("CI coverage rejects duplicate keys, spaced keys, merge keys, quoted flow-l
         "      - \tif: false\n        run: corepack npm run test-all\n",
       ),
     ],
+    [
+      "multiline plain-scalar continuation on run",
+      valid.replace(
+        gate,
+        "      - run: corepack npm run test-all\n          || true\n",
+      ),
+    ],
+    [
+      "multiline plain-scalar continuation on step continue-on-error",
+      valid.replace(
+        gate,
+        "      - continue-on-error: false\n          || true\n        run: corepack npm run test-all\n",
+      ),
+    ],
+    [
+      "multiline plain-scalar continuation on job continue-on-error",
+      valid.replace(
+        "  complete:\n",
+        "  complete:\n    continue-on-error: false\n      || true\n",
+      ),
+    ],
+    [
+      "multiline plain-scalar continuation on push branches flow list",
+      valid.replace("  push:\n", "  push:\n    branches: [main]\n      extra\n"),
+    ],
+    [
+      "over-indented job if before strategy",
+      valid.replace("  complete:\n", "  complete:\n      if: false\n"),
+    ],
+    [
+      "extra spaces on step item before lower-indented run",
+      valid.replace(
+        gate,
+        "      -   if: false\n        run: corepack npm run test-all\n",
+      ),
+    ],
+    [
+      "leading over-indented step item in steps sequence",
+      valid.replace(
+        "    steps:\n",
+        "    steps:\n        - if: false\n          run: echo skip\n",
+      ),
+    ],
   ]) {
     const root = await makeRepository("stock-server");
     await writeFile(join(root, ".github", "workflows", "ci.yml"), changed);
@@ -1376,6 +1419,28 @@ test("baseline-workflow rejects duplicate permissions/if, merge keys, non-read p
         "      - uses: actions/checkout@0123456789abcdef0123456789abcdef01234567\n" +
           reference,
       ),
+    ],
+    [
+      "multiline plain-scalar continuation on persist-credentials",
+      valid.replace(
+        "persist-credentials: false",
+        "persist-credentials: false\n            extra",
+      ),
+    ],
+    [
+      "multiline plain-scalar continuation on check-latest",
+      valid.replace(
+        "github.event_name == 'schedule' }}",
+        "github.event_name == 'schedule' }}\n            || true",
+      ),
+    ],
+    [
+      "multiline plain-scalar continuation on permissions contents",
+      valid.replace("  contents: read\n", "  contents: read\n    extra\n"),
+    ],
+    [
+      "over-indented job if before strategy in baseline workflow",
+      valid.replace("  complete:\n", "  complete:\n      if: false\n"),
     ],
   ]) {
     const root = await makeRepository("stock-server");
