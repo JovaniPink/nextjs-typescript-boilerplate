@@ -2,16 +2,25 @@
 
 import { realpathSync } from "node:fs";
 import { readFile, readdir, realpath, stat } from "node:fs/promises";
-import { dirname, isAbsolute, join, matchesGlob, resolve, sep } from "node:path";
+import {
+  dirname,
+  isAbsolute,
+  join,
+  matchesGlob,
+  relative,
+  resolve,
+  sep,
+} from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
-  blocks,
   field,
   hasCompleteCiCoverage,
   items,
   linesWithoutComments,
-  list,
+  mappingEntries,
+  scalar,
   unconditional,
+  unconditionalNeeds,
 } from "./workflow-coverage.mjs";
 
 const moduleRoot = dirname(fileURLToPath(import.meta.url));
@@ -26,35 +35,58 @@ const manifestKeys = new Set([
 const exceptionKeys = new Set(["ruleId", "reason", "issueUrl", "reviewAfter"]);
 const safePathPattern = /^(?:\.|[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*)$/u;
 const shellFragmentPattern = /(?:\$\(|`|&&|\|\||[;<>]|\r|\n)/u;
-const strictAuditPattern = /^(?:corepack )?npm audit(?:\s+[A-Za-z0-9._=/-]+)*$/u;
 const auditPolicyScriptPattern = /^node (?:\.\/)?scripts\/audit-dependencies\.mjs$/u;
 const issuePattern = /^https:\/\/github\.com\/[^/]+\/[^/]+\/issues\/[1-9][0-9]*$/u;
 const semanticVersionPattern = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/u;
+const allowedAuditLevels = new Set(["info", "low", "moderate", "high"]);
 
-function hasOmitDevFlag(script) {
-  return /(?:^|\s)--omit=dev(?:\s|$)|(?:^|\s)--omit\s+dev(?:\s|$)/u.test(script);
-}
+function parseStrictNpmAudit(script) {
+  const trimmed = script.trim();
+  if (
+    trimmed.length === 0 ||
+    shellFragmentPattern.test(trimmed) ||
+    /['"\\#]/u.test(trimmed)
+  ) {
+    return null;
+  }
+  const tokens = trimmed.split(/\s+/u);
+  let index = 0;
+  if (tokens[index] === "corepack") index += 1;
+  if (tokens[index] !== "npm" || tokens[index + 1] !== "audit") return null;
+  index += 2;
 
-function hasWeakAuditLevel(script) {
-  return /(?:^|\s)--audit-level(?:=|\s+)(?:critical|none)(?:\s|$)/u.test(script);
+  let omitDev = false;
+  while (index < tokens.length) {
+    const token = tokens[index];
+    if (token === "--omit=dev") {
+      omitDev = true;
+      index += 1;
+    } else if (token === "--omit" && tokens[index + 1] === "dev") {
+      omitDev = true;
+      index += 2;
+    } else if (token.startsWith("--audit-level=")) {
+      if (!allowedAuditLevels.has(token.slice("--audit-level=".length))) return null;
+      index += 1;
+    } else if (token === "--audit-level") {
+      if (!allowedAuditLevels.has(tokens[index + 1])) return null;
+      index += 2;
+    } else if (token === "--package-lock-only" || token === "--json") {
+      index += 1;
+    } else {
+      return null;
+    }
+  }
+  return { omitDev };
 }
 
 function isStrictProductionAuditScript(script) {
-  const trimmed = script.trim();
-  return (
-    strictAuditPattern.test(trimmed) &&
-    hasOmitDevFlag(trimmed) &&
-    !hasWeakAuditLevel(trimmed)
-  );
+  const parsed = parseStrictNpmAudit(script);
+  return parsed !== null && parsed.omitDev;
 }
 
 function isStrictDependencyAuditScript(script) {
-  const trimmed = script.trim();
-  return (
-    strictAuditPattern.test(trimmed) &&
-    !hasOmitDevFlag(trimmed) &&
-    !hasWeakAuditLevel(trimmed)
-  );
+  const parsed = parseStrictNpmAudit(script);
+  return parsed !== null && !parsed.omitDev;
 }
 
 function isDependencyAuditPolicyScript(script) {
@@ -84,6 +116,7 @@ function assertSafeRelativePath(value, label) {
     isAbsolute(value) ||
     value.includes("\\") ||
     value.split("/").includes("..") ||
+    (value !== "." && value.split("/").includes(".")) ||
     !safePathPattern.test(value) ||
     shellFragmentPattern.test(value)
   ) {
@@ -188,6 +221,60 @@ function stripJsonComments(text) {
   return result.replace(/,(\s*[}\]])/gu, "$1");
 }
 
+function stripJsComments(text) {
+  let result = "";
+  let quote = null;
+  let escaped = false;
+  let lineComment = false;
+  let blockComment = false;
+
+  for (let index = 0; index < text.length; index += 1) {
+    const character = text[index];
+    const next = text[index + 1];
+
+    if (lineComment) {
+      if (character === "\n") {
+        lineComment = false;
+        result += character;
+      }
+      continue;
+    }
+    if (blockComment) {
+      if (character === "*" && next === "/") {
+        blockComment = false;
+        index += 1;
+      } else if (character === "\n") {
+        result += "\n";
+      }
+      continue;
+    }
+    if (quote) {
+      result += character;
+      if (escaped) {
+        escaped = false;
+      } else if (character === "\\") {
+        escaped = true;
+      } else if (character === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (character === '"' || character === "'" || character === "`") {
+      quote = character;
+      result += character;
+    } else if (character === "/" && next === "/") {
+      lineComment = true;
+      index += 1;
+    } else if (character === "/" && next === "*") {
+      blockComment = true;
+      index += 1;
+    } else {
+      result += character;
+    }
+  }
+  return result;
+}
+
 async function readJsonc(filePath, maximumBytes, label) {
   const text = await readBoundedFile(filePath, maximumBytes, label);
   try {
@@ -283,7 +370,7 @@ function validateManifest(manifest, spec, ruleIds, now) {
     }
     if (
       typeof exception.reason !== "string" ||
-      exception.reason.length < 12 ||
+      exception.reason.trim().length < 12 ||
       exception.reason.length > 500 ||
       shellFragmentPattern.test(exception.reason)
     ) {
@@ -421,7 +508,10 @@ const shellWords = new Set([
   "cd",
   "command",
   "continue",
+  "coproc",
   "declare",
+  "dirs",
+  "disown",
   "do",
   "done",
   "elif",
@@ -453,6 +543,7 @@ const shellWords = new Set([
   "select",
   "set",
   "shift",
+  "shopt",
   "source",
   "suspend",
   "test",
@@ -471,31 +562,204 @@ const shellWords = new Set([
   "while",
 ]);
 
-function runsInsideTheShell(segment) {
-  const words = segment.split(/\s+/u).filter(Boolean);
-  while (words.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/u.test(words[0])) words.shift();
-  if (words.length === 0) return true;
-  return /^[({!]/u.test(words[0]) || shellWords.has(words[0]);
+function parseAndChain(script) {
+  if (typeof script !== "string" || /[\r\n`]/u.test(script)) return null;
+  const segments = [];
+  let currentSegment = [];
+  let raw = "";
+  let unquoted = "";
+  let hasWord = false;
+  let hasExpansion = false;
+  let hasQuotedNamePrefix = false;
+  let quote = null;
+
+  const finishWord = () => {
+    if (!hasWord) return;
+    currentSegment.push({
+      raw,
+      unquoted,
+      hasExpansion,
+      hasQuotedNamePrefix,
+    });
+    raw = "";
+    unquoted = "";
+    hasWord = false;
+    hasExpansion = false;
+    hasQuotedNamePrefix = false;
+  };
+
+  for (let index = 0; index < script.length; index += 1) {
+    const ch = script[index];
+    const next = script[index + 1];
+
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      } else {
+        unquoted += ch;
+      }
+      raw += ch;
+      continue;
+    }
+
+    if (quote === '"') {
+      if (ch === "\\") {
+        if (next === undefined) return null;
+        if (next === '"' || next === "\\" || next === "$" || next === "`") {
+          unquoted += next;
+          raw += ch + next;
+          index += 1;
+        } else {
+          unquoted += ch;
+          raw += ch;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        quote = null;
+        raw += ch;
+        continue;
+      }
+      if (ch === "$") {
+        if (next === "(") return null;
+        hasExpansion = true;
+      }
+      unquoted += ch;
+      raw += ch;
+      continue;
+    }
+
+    if (/\s/u.test(ch)) {
+      finishWord();
+      continue;
+    }
+    if (ch === "#") {
+      if (!hasWord) return null;
+      raw += ch;
+      unquoted += ch;
+      continue;
+    }
+    if (ch === "&") {
+      if (next !== "&" || script[index + 2] === "&") return null;
+      finishWord();
+      if (currentSegment.length === 0) return null;
+      segments.push(currentSegment);
+      currentSegment = [];
+      index += 1;
+      continue;
+    }
+    if (
+      ch === "|" ||
+      ch === ";" ||
+      ch === "(" ||
+      ch === ")" ||
+      ch === "{" ||
+      ch === "}" ||
+      ch === "<" ||
+      ch === ">"
+    ) {
+      return null;
+    }
+    if (ch === "$") {
+      if (next === "(") return null;
+      hasExpansion = true;
+      hasWord = true;
+      raw += ch;
+      unquoted += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      if (!unquoted.includes("=")) hasQuotedNamePrefix = true;
+      quote = ch;
+      hasWord = true;
+      raw += ch;
+      continue;
+    }
+    if (ch === "\\") {
+      if (next === undefined) return null;
+      if (!unquoted.includes("=")) hasQuotedNamePrefix = true;
+      hasWord = true;
+      raw += ch + next;
+      unquoted += next;
+      index += 1;
+      continue;
+    }
+    hasWord = true;
+    raw += ch;
+    unquoted += ch;
+  }
+
+  if (quote !== null) return null;
+  finishWord();
+  if (currentSegment.length === 0) return null;
+  segments.push(currentSegment);
+
+  for (const segment of segments) {
+    let commandIndex = 0;
+    while (
+      commandIndex < segment.length &&
+      !segment[commandIndex].hasQuotedNamePrefix &&
+      /^[A-Za-z_][A-Za-z0-9_]*=/u.test(segment[commandIndex].unquoted)
+    ) {
+      commandIndex += 1;
+    }
+    if (commandIndex >= segment.length) return null;
+    const command = segment[commandIndex];
+    if (
+      command.hasExpansion ||
+      command.unquoted.length === 0 ||
+      command.unquoted.startsWith("!") ||
+      shellWords.has(command.unquoted)
+    ) {
+      return null;
+    }
+  }
+
+  return segments;
 }
 
-function scriptReferences(script) {
-  if (
-    typeof script !== "string" ||
-    /\|\||[|;`\r\n]|\$\(/u.test(script) ||
-    /&/u.test(script.replaceAll("&&", ""))
-  )
-    return [];
-  const segments = script.split("&&").map((segment) => segment.trim());
-  if (segments.some(runsInsideTheShell)) return [];
-  return segments.flatMap((segment) => {
-    if (/^(?:corepack )?npm test$/u.test(segment)) return ["test"];
-    const match = /^(?:corepack )?npm run ([A-Za-z0-9:._-]+)$/u.exec(segment);
-    return match ? [match[1]] : [];
+function hasCommandInChain(script, commandPrefix) {
+  const segments = parseAndChain(script);
+  if (!segments) return false;
+  return segments.some((segment) => {
+    let offset = 0;
+    while (
+      offset < segment.length &&
+      !segment[offset].hasQuotedNamePrefix &&
+      /^[A-Za-z_][A-Za-z0-9_]*=/u.test(segment[offset].unquoted)
+    ) {
+      offset += 1;
+    }
+    return commandPrefix.every(
+      (expected, index) => segment[offset + index]?.unquoted === expected,
+    );
   });
 }
 
-function hasScriptReference(script, name) {
-  return scriptReferences(script).includes(name);
+function scriptReferences(script) {
+  const segments = parseAndChain(script);
+  if (!segments) return [];
+  return segments.flatMap((segment) => {
+    if (segment.some((word) => word.raw !== word.unquoted)) return [];
+    const words = segment.map((word) => word.unquoted);
+    const offset = words[0] === "corepack" ? 1 : 0;
+    if (
+      words[offset] === "npm" &&
+      words[offset + 1] === "test" &&
+      words.length === offset + 2
+    ) {
+      return ["test"];
+    }
+    if (
+      words[offset] === "npm" &&
+      words[offset + 1] === "run" &&
+      words.length === offset + 3 &&
+      /^[A-Za-z0-9:._-]+$/u.test(words[offset + 2])
+    ) {
+      return [words[offset + 2]];
+    }
+    return [];
+  });
 }
 
 function scriptTransitivelyReferences(scripts, entry, target, visited = new Set()) {
@@ -516,43 +780,68 @@ const baselineActionPattern =
 const scheduledCurrencyExpression = "${{ github.event_name == 'schedule' }}";
 
 function stepUses(step, pattern) {
-  return pattern.test(field(step, "uses")?.value ?? "");
+  return pattern.test(scalar(field(step, "uses")) ?? "");
 }
 
 // Every property must be proven inside one parsed workflow; comments and text
 // spread across files prove nothing.
 export function hasBaselineWorkflow(text) {
   const workflow = { value: "", body: linesWithoutComments(text) };
-  const schedule = field(field(workflow, "on"), "schedule");
+  if (!mappingEntries(workflow)) return false;
+  const onBlock = field(workflow, "on");
+  if (!mappingEntries(onBlock)) return false;
+  const schedule = field(onBlock, "schedule");
   const permissions = field(workflow, "permissions");
+  const permissionEntries = mappingEntries(permissions);
   if (
-    !items(schedule).some((entry) => field(entry, "cron")?.value) ||
-    field(permissions, "contents")?.value !== "read" ||
-    blocks(permissions?.body ?? []).some((entry) => entry.value === "write")
+    !items(schedule).some(
+      (entry) => mappingEntries(entry) && scalar(field(entry, "cron")),
+    ) ||
+    !permissionEntries ||
+    scalar(field(permissions, "contents")) !== "read" ||
+    permissionEntries.some((entry) => {
+      const level = scalar(entry);
+      return level !== "read" && level !== "none";
+    })
   )
     return false;
-  const jobs = field(workflow, "jobs");
-  if (!jobs || jobs.value !== "") return false;
-  return blocks(jobs.body).some((job) => {
-    if (!unconditional(job) || field(job, "permissions")) return false;
+  const jobEntries = mappingEntries(field(workflow, "jobs"));
+  if (!jobEntries) return false;
+  const jobsByName = new Map(jobEntries.map((job) => [job.key, job]));
+  const needsMemo = new Map();
+  return jobEntries.some((job) => {
+    if (
+      !unconditional(job) ||
+      field(job, "permissions") ||
+      field(job, "uses") ||
+      !unconditionalNeeds(job, jobsByName, new Set(), needsMemo)
+    )
+      return false;
     const steps = items(field(job, "steps"));
-    const actionIndex = steps.findIndex(
-      (step) =>
-        unconditional(step) &&
-        stepUses(step, baselineActionPattern) &&
-        field(field(step, "with"), "check-latest")?.value ===
-          scheduledCurrencyExpression,
+    const actionIndex = steps.findIndex((step) => {
+      if (!unconditional(step) || !stepUses(step, baselineActionPattern)) return false;
+      const withBlock = field(step, "with");
+      return (
+        mappingEntries(withBlock) !== null &&
+        scalar(field(withBlock, "check-latest")) === scheduledCurrencyExpression
+      );
+    });
+    if (actionIndex <= 0) return false;
+    const priorSteps = steps.slice(0, actionIndex);
+    if (priorSteps.some((step) => !mappingEntries(step))) return false;
+    const priorCheckouts = priorSteps.filter((step) =>
+      stepUses(step, /^actions\/checkout@[\w.-]+$/u),
     );
     return (
-      actionIndex > 0 &&
-      steps
-        .slice(0, actionIndex)
-        .some(
-          (step) =>
-            unconditional(step) &&
-            stepUses(step, /^actions\/checkout@[\w.-]+$/u) &&
-            field(field(step, "with"), "persist-credentials")?.value === "false",
-        )
+      priorCheckouts.length > 0 &&
+      priorCheckouts.every((step) => {
+        const withBlock = field(step, "with");
+        return (
+          unconditional(step) &&
+          mappingEntries(withBlock) !== null &&
+          scalar(field(withBlock, "persist-credentials")) === "false"
+        );
+      })
     );
   });
 }
@@ -697,8 +986,15 @@ export async function checkRepository({
   };
 
   const applications = [];
+  const seenResolvedApps = new Set();
   for (const [index, appPath] of manifest.nextApps.entries()) {
     const appRoot = await resolveWithin(projectRoot, appPath, `nextApps[${index}]`);
+    if (seenResolvedApps.has(appRoot)) {
+      throw new BaselineInputError(
+        `nextApps resolves to a duplicate directory: ${appPath}`,
+      );
+    }
+    seenResolvedApps.add(appRoot);
     const appPackagePath = await resolveWithin(
       appRoot,
       "package.json",
@@ -879,7 +1175,7 @@ export async function checkRepository({
   const allowScripts = rootPackage.allowScripts;
   const installScriptPackages = Object.entries(lockedPackages ?? {}).filter(
     ([path, entry]) =>
-      path.includes("node_modules/") &&
+      /(?:^|\/)node_modules\/.+/u.test(path) &&
       isPlainObject(entry) &&
       entry.hasInstallScript === true,
   );
@@ -887,12 +1183,21 @@ export async function checkRepository({
     "install-script-policy",
     lockfileValid &&
       isPlainObject(allowScripts) &&
-      Object.values(allowScripts).every((value) => typeof value === "boolean") &&
+      Object.entries(allowScripts).every(
+        ([key, value]) => key.trim().length > 0 && typeof value === "boolean",
+      ) &&
       installScriptPackages.every(([path, entry]) => {
-        const name = entry.name ?? path.split("node_modules/").at(-1);
+        const extractedName = path.split("node_modules/").at(-1);
+        const name =
+          typeof entry.name === "string" && entry.name.trim().length > 0
+            ? entry.name
+            : extractedName;
+        if (typeof name !== "string" || name.trim().length === 0) return false;
+        const hasVersion =
+          typeof entry.version === "string" && entry.version.trim().length > 0;
         return (
           Object.hasOwn(allowScripts, name) ||
-          Object.hasOwn(allowScripts, name + "@" + entry.version)
+          (hasVersion && Object.hasOwn(allowScripts, `${name}@${entry.version}`))
         );
       }),
     "allowScripts must explicitly allow or deny every locked install-script package, including optional and nested packages",
@@ -1016,59 +1321,78 @@ export async function checkRepository({
     );
   }
 
+  const strippedConfigText = configText.map(stripJsComments);
+
   if (profile.deployment === "static") {
     record(
       "profile-static",
-      configText.every((text) => /output\s*:\s*["']export["']/u.test(text)),
+      strippedConfigText.every((text) => /\boutput\s*:\s*["']export["']/u.test(text)),
       "stock-static applications must declare output: export",
-    );
-    const artifactScript = spec.staticArtifactScripts.find(
-      (scriptName) => typeof scripts[scriptName] === "string",
     );
     record(
       "profile-static",
-      Boolean(
-        artifactScript &&
-        (scriptTransitivelyReferences(scripts, "test-all", artifactScript) ||
-          hasScriptReference(scripts.build ?? "", artifactScript)),
+      spec.staticArtifactScripts.some(
+        (scriptName) =>
+          typeof scripts[scriptName] === "string" &&
+          scripts[scriptName].trim().length > 0 &&
+          (scriptTransitivelyReferences(scripts, "test-all", scriptName) ||
+            scriptTransitivelyReferences(scripts, "build", scriptName)),
       ),
       "stock-static applications must verify the generated static artifact",
     );
   } else if (profile.deployment === "server") {
     record(
       "profile-server",
-      configText.every((text) => !/output\s*:\s*["']export["']/u.test(text)) &&
-        /next build/u.test(scripts.build ?? ""),
+      strippedConfigText.every(
+        (text) => !/\boutput\s*:\s*["']export["']/u.test(text),
+      ) && hasCommandInChain(scripts.build ?? "", ["next", "build"]),
       "stock-server applications must retain a non-exported Next production build",
     );
   } else if (profile.deployment === "hybrid") {
+    const normalizeWorkspacePattern = (pattern) => pattern.replace(/^\.\//u, "");
+    const matchesWorkspaces = (targetPath, workspaces) =>
+      workspaces.some(
+        (pattern) =>
+          !pattern.startsWith("!") &&
+          pattern.length > 0 &&
+          matchesGlob(targetPath, normalizeWorkspacePattern(pattern)),
+      ) &&
+      !workspaces.some(
+        (pattern) =>
+          pattern.startsWith("!") &&
+          pattern.length > 1 &&
+          matchesGlob(targetPath, normalizeWorkspacePattern(pattern.slice(1))),
+      );
     record(
       "profile-hybrid",
       (rootPackageName
         ? Array.isArray(rootPackage.workspaces) &&
-          rootPackage.workspaces.every((pattern) => typeof pattern === "string") &&
-          applications.every(
-            ({ appPath }) =>
-              rootPackage.workspaces.some(
-                (pattern) => !pattern.startsWith("!") && matchesGlob(appPath, pattern),
-              ) &&
-              !rootPackage.workspaces.some(
-                (pattern) =>
-                  pattern.startsWith("!") && matchesGlob(appPath, pattern.slice(1)),
-              ),
-          )
+          rootPackage.workspaces.every(
+            (pattern) => typeof pattern === "string" && pattern.trim().length > 0,
+          ) &&
+          applications.every(({ appPath, appRoot }) => {
+            const resolvedPath = relative(projectRoot, appRoot).split(sep).join("/");
+            return (
+              resolvedPath.length > 0 &&
+              matchesWorkspaces(appPath, rootPackage.workspaces) &&
+              matchesWorkspaces(resolvedPath, rootPackage.workspaces)
+            );
+          })
         : true) &&
         manifest.nextApps.every((app) => app !== ".") &&
-        applications.every((app) => isWithin(projectRoot, app.appRoot)),
+        applications.every(
+          (app) => app.appRoot !== projectRoot && isWithin(projectRoot, app.appRoot),
+        ),
       "monorepo-hybrid applications must be declared workspace roots below projectRoot",
     );
   } else if (profile.deployment === "vinext") {
     record(
       "profile-vinext",
       packageVersion(rootPackage, "vinext") === framework.vinext &&
-        /(?:^|\s)vite(?:\s|$)/u.test(scripts.dev ?? "") &&
-        /vite build/u.test(scripts.build ?? "") &&
+        hasCommandInChain(scripts.dev ?? "", ["vite"]) &&
+        hasCommandInChain(scripts.build ?? "", ["vite", "build"]) &&
         typeof scripts["test:artifact"] === "string" &&
+        scripts["test:artifact"].trim().length > 0 &&
         Boolean(await findFirstExisting(projectRoot, ["netlify.toml"])),
       "vinext profile must preserve exact Vinext, Vite build, Netlify, and artifact-test boundaries",
     );

@@ -11,6 +11,12 @@ import {
   fetchLatestDocument,
   validateLatestDocument,
 } from "../check.mjs";
+import {
+  linesWithoutComments,
+  mappingEntries,
+  field,
+  unconditionalNeeds,
+} from "../workflow-coverage.mjs";
 
 const fixtureRoot = new URL("./fixtures/", import.meta.url);
 const actionReference =
@@ -1117,4 +1123,692 @@ test("accepts strict npm audit and committed audit-dependencies policy scripts",
     await withPackage(root, (pkg) => change(pkg.scripts));
     assert.ok((await failingRules(root)).has("quality-scripts"), label);
   }
+});
+
+test("install-script-policy rejects empty keys, blank lockfile names, and missing versions", async () => {
+  const blankName = await makeRepository("stock-server");
+  await withPackage(blankName, (pkg) => {
+    pkg.allowScripts = { "reviewed-native-package": false, "": false };
+  });
+  await writeJson(join(blankName, "package-lock.json"), {
+    lockfileVersion: 3,
+    packages: {
+      "node_modules/unreviewed-native": {
+        name: "",
+        version: "1.0.0",
+        hasInstallScript: true,
+      },
+    },
+  });
+  assert.ok(
+    (await failingRules(blankName)).has("install-script-policy"),
+    "blank entry.name must not match empty allowScripts key",
+  );
+
+  const missingVersion = await makeRepository("stock-server");
+  await withPackage(missingVersion, (pkg) => {
+    pkg.allowScripts = { "unreviewed-native@undefined": false };
+  });
+  await writeJson(join(missingVersion, "package-lock.json"), {
+    lockfileVersion: 3,
+    packages: {
+      "node_modules/unreviewed-native": {
+        hasInstallScript: true,
+      },
+    },
+  });
+  assert.ok(
+    (await failingRules(missingVersion)).has("install-script-policy"),
+    "missing version must not match @undefined allowScripts key",
+  );
+
+  const whitespaceKey = await makeRepository("stock-server");
+  await withPackage(whitespaceKey, (pkg) => {
+    pkg.allowScripts["   "] = false;
+  });
+  assert.ok(
+    (await failingRules(whitespaceKey)).has("install-script-policy"),
+    "whitespace-only allowScripts key must fail",
+  );
+
+  const aliased = await makeRepository("stock-server");
+  await withPackage(aliased, (pkg) => {
+    pkg.allowScripts = { "real-native@2.3.4": false };
+  });
+  await writeJson(join(aliased, "package-lock.json"), {
+    lockfileVersion: 3,
+    packages: {
+      "node_modules/alias-pkg": {
+        name: "real-native",
+        version: "2.3.4",
+        hasInstallScript: true,
+      },
+    },
+  });
+  assert.equal((await verify(aliased)).passed, true);
+});
+
+test("CI coverage rejects duplicate keys, spaced keys, merge keys, quoted flow-list exclusions, dynamic/mixed matrices, and skipped needs", async () => {
+  const valid = workflow();
+  const gate = "      - run: corepack npm run test-all\n";
+  for (const [label, changed] of [
+    [
+      "duplicate job if",
+      valid.replace("  complete:\n", "  complete:\n    if: false\n    if: false\n"),
+    ],
+    [
+      "duplicate step if",
+      valid.replace(
+        gate,
+        "      - if: false\n        if: false\n        run: corepack npm run test-all\n",
+      ),
+    ],
+    [
+      "duplicate step continue-on-error",
+      valid.replace(
+        gate,
+        "      - continue-on-error: true\n        continue-on-error: true\n        run: corepack npm run test-all\n",
+      ),
+    ],
+    [
+      "duplicate step shell",
+      valid.replace(
+        gate,
+        "      - shell: bash {0}\n        shell: bash {0}\n        run: corepack npm run test-all\n",
+      ),
+    ],
+    [
+      "duplicate step working-directory",
+      valid.replace(
+        gate,
+        "      - working-directory: docs\n        working-directory: docs\n        run: corepack npm run test-all\n",
+      ),
+    ],
+    [
+      "duplicate matrix exclude",
+      valid.replace(
+        "        node-version: [22, 24]",
+        "        node-version: [22, 24]\n        exclude:\n          - node-version: 24\n        exclude:\n          - node-version: 24",
+      ),
+    ],
+    [
+      "duplicate push branches",
+      valid.replace(
+        "  push:\n",
+        "  push:\n    branches: [release]\n    branches: [release]\n",
+      ),
+    ],
+    [
+      "duplicate pull_request types",
+      valid.replace(
+        "  pull_request:\n",
+        "  pull_request:\n    types: [closed]\n    types: [closed]\n",
+      ),
+    ],
+    [
+      "space before colon in job if",
+      valid.replace("  complete:\n", "  complete:\n    if : false\n"),
+    ],
+    [
+      "space before colon in step continue-on-error",
+      valid.replace(
+        gate,
+        "      - continue-on-error : true\n        run: corepack npm run test-all\n",
+      ),
+    ],
+    [
+      "flow list quoted negative brace glob with comma",
+      valid.replace("  push:\n", '  push:\n    branches: [main, "!{main,release}"]\n'),
+    ],
+    [
+      "empty sibling matrix axis",
+      valid.replace(
+        "        node-version: [22, 24]",
+        "        node-version: [22, 24]\n        os: []",
+      ),
+    ],
+    [
+      "dynamic sibling matrix axis",
+      valid.replace(
+        "        node-version: [22, 24]",
+        "        node-version: [22, 24]\n        os: $" + "{{ fromJSON('[]') }}",
+      ),
+    ],
+    [
+      "mixed matrix with unreferenced axis and include",
+      valid.replace(
+        "        node-version: [22, 24]",
+        "        os: $" +
+          "{{ fromJSON('[]') }}\n        include:\n          - node-version: 22\n          - node-version: 24",
+      ),
+    ],
+    [
+      "job needs conditional job",
+      valid.replace(
+        "jobs:\n  complete:\n",
+        "jobs:\n  gated:\n    if: false\n    steps:\n      - run: echo skip\n  complete:\n    needs: gated\n",
+      ),
+    ],
+    [
+      "job needs missing job",
+      valid.replace("  complete:\n", "  complete:\n    needs: [missing]\n"),
+    ],
+    [
+      "reusable workflow job with bogus steps",
+      valid.replace(
+        "  complete:\n",
+        "  complete:\n    uses: org/repo/.github/workflows/other.yml@0123456789abcdef0123456789abcdef01234567\n",
+      ),
+    ],
+    [
+      "second setup-node hidden inside malformed step",
+      valid.replace(
+        gate,
+        "      - uses: actions/setup-node@0123456789abcdef0123456789abcdef01234567\n        if: false\n        if: false\n" +
+          gate,
+      ),
+    ],
+    [
+      "tab-indented conditional key on step",
+      valid.replace(
+        gate,
+        "      - \tif: false\n        run: corepack npm run test-all\n",
+      ),
+    ],
+    [
+      "multiline plain-scalar continuation on run",
+      valid.replace(
+        gate,
+        "      - run: corepack npm run test-all\n          || true\n",
+      ),
+    ],
+    [
+      "multiline plain-scalar continuation on step continue-on-error",
+      valid.replace(
+        gate,
+        "      - continue-on-error: false\n          || true\n        run: corepack npm run test-all\n",
+      ),
+    ],
+    [
+      "multiline plain-scalar continuation on job continue-on-error",
+      valid.replace(
+        "  complete:\n",
+        "  complete:\n    continue-on-error: false\n      || true\n",
+      ),
+    ],
+    [
+      "multiline plain-scalar continuation on push branches flow list",
+      valid.replace("  push:\n", "  push:\n    branches: [main]\n      extra\n"),
+    ],
+    [
+      "over-indented job if before strategy",
+      valid.replace("  complete:\n", "  complete:\n      if: false\n"),
+    ],
+    [
+      "extra spaces on step item before lower-indented run",
+      valid.replace(
+        gate,
+        "      -   if: false\n        run: corepack npm run test-all\n",
+      ),
+    ],
+    [
+      "leading over-indented step item in steps sequence",
+      valid.replace(
+        "    steps:\n",
+        "    steps:\n        - if: false\n          run: echo skip\n",
+      ),
+    ],
+  ]) {
+    const root = await makeRepository("stock-server");
+    await writeFile(join(root, ".github", "workflows", "ci.yml"), changed);
+    assert.ok((await failingRules(root)).has("ci-coverage"), label);
+  }
+
+  // Positive controls: static multi-axis matrix and unconditional needs chain stay valid.
+  const multiAxis = await makeRepository("stock-server");
+  await writeFile(
+    join(multiAxis, ".github", "workflows", "ci.yml"),
+    valid
+      .replace(
+        "        node-version: [22, 24]",
+        "        node-version: [22, 24]\n        os: [ubuntu-latest]",
+      )
+      .replace(
+        "jobs:\n  complete:\n",
+        "jobs:\n  prep:\n    steps:\n      - run: echo ok\n  complete:\n    needs: prep\n",
+      ),
+  );
+  assert.equal((await verify(multiAxis)).passed, true);
+});
+
+test("baseline-workflow rejects duplicate permissions/if, merge keys, non-read permissions, skipped needs, and later credentialed checkout", async () => {
+  const valid = workflow();
+  const reference = "      - uses: " + actionReference;
+  for (const [label, changed] of [
+    [
+      "duplicate job permissions",
+      valid.replace(
+        "  complete:\n",
+        "  complete:\n    permissions: write-all\n    permissions: write-all\n",
+      ),
+    ],
+    [
+      "duplicate job if",
+      valid.replace("  complete:\n", "  complete:\n    if: false\n    if: false\n"),
+    ],
+    [
+      "permissions YAML merge key",
+      valid.replace(
+        "  contents: read\n",
+        "  contents: read\n  <<: *write-permissions\n",
+      ),
+    ],
+    [
+      "non-read permission value",
+      valid.replace("  contents: read\n", "  contents: read\n  packages: write-all\n"),
+    ],
+    [
+      "space before colon in write permission",
+      valid.replace("  contents: read\n", "  contents: read\n  packages : write\n"),
+    ],
+    [
+      "job needs conditional job",
+      valid.replace(
+        "jobs:\n  complete:\n",
+        "jobs:\n  gated:\n    if: false\n    steps:\n      - run: echo skip\n  complete:\n    needs: gated\n",
+      ),
+    ],
+    [
+      "later checkout persisting credentials before baseline action",
+      valid.replace(
+        reference,
+        "      - uses: actions/checkout@0123456789abcdef0123456789abcdef01234567\n" +
+          reference,
+      ),
+    ],
+    [
+      "multiline plain-scalar continuation on persist-credentials",
+      valid.replace(
+        "persist-credentials: false",
+        "persist-credentials: false\n            extra",
+      ),
+    ],
+    [
+      "multiline plain-scalar continuation on check-latest",
+      valid.replace(
+        "github.event_name == 'schedule' }}",
+        "github.event_name == 'schedule' }}\n            || true",
+      ),
+    ],
+    [
+      "multiline plain-scalar continuation on permissions contents",
+      valid.replace("  contents: read\n", "  contents: read\n    extra\n"),
+    ],
+    [
+      "over-indented job if before strategy in baseline workflow",
+      valid.replace("  complete:\n", "  complete:\n      if: false\n"),
+    ],
+  ]) {
+    const root = await makeRepository("stock-server");
+    await writeFile(join(root, ".github", "workflows", "ci.yml"), changed);
+    assert.ok((await failingRules(root)).has("baseline-workflow"), label);
+  }
+
+  const readAndNone = await makeRepository("stock-server");
+  await writeFile(
+    join(readAndNone, ".github", "workflows", "ci.yml"),
+    valid.replace("  contents: read\n", "  contents: read\n  packages: none\n"),
+  );
+  assert.equal((await verify(readAndNone)).passed, true);
+});
+
+test("test-all rejects shell comments, quoted && spans, escaped/quoted builtins, redirections, and variable commands", async () => {
+  const complete = basePackage().scripts["test-all"];
+  for (const [label, change] of [
+    [
+      "shell comment swallowing gates",
+      (s) => (s["test-all"] = "true # && " + complete),
+    ],
+    [
+      "single-quoted && span",
+      (s) => (s["test-all"] = "echo ' && " + complete + " && echo '"),
+    ],
+    [
+      "double-quoted && span",
+      (s) => (s["test-all"] = 'echo " && ' + complete + ' && echo "'),
+    ],
+    ["backslash-escaped exit", (s) => (s["test-all"] = "\\exit 0 && " + complete)],
+    ["single-quoted exit", (s) => (s["test-all"] = "'exit' 0 && " + complete)],
+    ["double-quoted exec", (s) => (s["test-all"] = '"exec" true && ' + complete)],
+    ["partially quoted exit", (s) => (s["test-all"] = "e'x'it 0 && " + complete)],
+    [
+      "quoted-whitespace env assignment before exit",
+      (s) => (s["test-all"] = "A='foo bar' exit 0 && " + complete),
+    ],
+    [
+      "redirection before exit",
+      (s) => (s["test-all"] = ">/dev/null exit 0 && " + complete),
+    ],
+    [
+      "fd redirection before exit",
+      (s) => (s["test-all"] = "2>/dev/null exit 0 && " + complete),
+    ],
+    ["variable expansion command", (s) => (s["test-all"] = "$CMD && " + complete)],
+  ]) {
+    const root = await makeRepository("stock-server");
+    await withPackage(root, (pkg) => change(pkg.scripts));
+    assert.ok((await failingRules(root)).has("quality-scripts"), label);
+  }
+
+  const withQuotedArg = await makeRepository("stock-server");
+  await withPackage(withQuotedArg, (pkg) => {
+    pkg.scripts["test-all"] =
+      complete + ' && node scripts/extra.mjs --label "product check"';
+  });
+  assert.equal((await verify(withQuotedArg)).passed, true);
+});
+
+test("audit scripts reject unapproved flags and subcommands", async () => {
+  for (const [label, change] of [
+    [
+      "production audit --version",
+      (s) => (s["audit:production"] = "corepack npm audit --omit=dev --version"),
+    ],
+    [
+      "production audit --help",
+      (s) => (s["audit:production"] = "corepack npm audit --omit=dev --help"),
+    ],
+    [
+      "production audit -h",
+      (s) => (s["audit:production"] = "corepack npm audit --omit=dev -h"),
+    ],
+    [
+      "production audit --omit=prod",
+      (s) =>
+        (s["audit:production"] =
+          "corepack npm audit --omit=dev --omit=prod --audit-level=high"),
+    ],
+    [
+      "production audit --no-audit",
+      (s) =>
+        (s["audit:production"] =
+          "corepack npm audit --omit=dev --audit-level=high --no-audit"),
+    ],
+    [
+      "production audit uppercase CRITICAL",
+      (s) =>
+        (s["audit:production"] =
+          "corepack npm audit --omit=dev --audit-level=CRITICAL"),
+    ],
+    [
+      "production audit fix subcommand",
+      (s) => (s["audit:production"] = "corepack npm audit fix --omit=dev"),
+    ],
+    [
+      "dependency audit --version",
+      (s) => (s["audit:dependencies"] = "corepack npm audit --version"),
+    ],
+    [
+      "dependency audit --omit=prod",
+      (s) => (s["audit:dependencies"] = "corepack npm audit --omit=prod"),
+    ],
+    [
+      "dependency audit --omit=optional",
+      (s) => (s["audit:dependencies"] = "corepack npm audit --omit=optional"),
+    ],
+    [
+      "dependency audit --offline",
+      (s) => (s["audit:dependencies"] = "corepack npm audit --offline"),
+    ],
+    [
+      "dependency audit uppercase CRITICAL",
+      (s) => (s["audit:dependencies"] = "corepack npm audit --audit-level=CRITICAL"),
+    ],
+  ]) {
+    const root = await makeRepository("stock-server");
+    await withPackage(root, (pkg) => change(pkg.scripts));
+    assert.ok((await failingRules(root)).has("quality-scripts"), label);
+  }
+
+  const validFlags = await makeRepository("stock-server");
+  await withPackage(validFlags, (pkg) => {
+    pkg.scripts["audit:production"] =
+      "corepack npm audit --omit dev --audit-level moderate";
+    pkg.scripts["audit:dependencies"] =
+      "corepack npm audit --audit-level=high --package-lock-only";
+  });
+  assert.equal((await verify(validFlags)).passed, true);
+});
+
+test("rejects non-canonical dot path aliases and in-repo symlink workspace bypasses", async () => {
+  // 1. Non-canonical dot segments in manifest paths
+  const dotAlias = await makeRepository("monorepo-hybrid");
+  await writeJson(
+    join(dotAlias, ".github", "nextjs-baseline.json"),
+    manifest("monorepo-hybrid", ["./apps/web"]),
+  );
+  await assert.rejects(() => verify(dotAlias), /bounded repository-relative path/u);
+
+  const rootDotAlias = await makeRepository("monorepo-hybrid");
+  await writeJson(
+    join(rootDotAlias, ".github", "nextjs-baseline.json"),
+    manifest("monorepo-hybrid", ["./."]),
+  );
+  await assert.rejects(() => verify(rootDotAlias), /bounded repository-relative path/u);
+
+  // 2. Symlink in hybrid repo resolving to projectRoot
+  const rootSymlink = await makeRepository("monorepo-hybrid");
+  const rootPkg = JSON.parse(await readFile(join(rootSymlink, "package.json"), "utf8"));
+  await addApp(rootSymlink, ".", rootPkg);
+  await symlink("..", join(rootSymlink, "apps", "root-alias"));
+  await writeJson(
+    join(rootSymlink, ".github", "nextjs-baseline.json"),
+    manifest("monorepo-hybrid", ["apps/root-alias"]),
+  );
+  assert.ok(
+    (await failingRules(rootSymlink)).has("profile-hybrid"),
+    "symlink resolving to projectRoot must fail profile-hybrid",
+  );
+
+  // 3. Symlink in hybrid repo resolving to a directory outside declared workspaces
+  const outsideWorkspace = await makeRepository("monorepo-hybrid");
+  const webPkg = JSON.parse(
+    await readFile(join(outsideWorkspace, "apps", "web", "package.json"), "utf8"),
+  );
+  await addApp(outsideWorkspace, "unlisted/web", webPkg);
+  await symlink("../unlisted/web", join(outsideWorkspace, "apps", "sneaky"));
+  await writeJson(
+    join(outsideWorkspace, ".github", "nextjs-baseline.json"),
+    manifest("monorepo-hybrid", ["apps/sneaky"]),
+  );
+  assert.ok(
+    (await failingRules(outsideWorkspace)).has("profile-hybrid"),
+    "symlink resolving outside declared workspaces must fail profile-hybrid",
+  );
+
+  // 4. Duplicate apps via symlink
+  const dupSymlink = await makeRepository("monorepo-hybrid");
+  await symlink("web", join(dupSymlink, "apps", "web-alias"));
+  await writeJson(
+    join(dupSymlink, ".github", "nextjs-baseline.json"),
+    manifest("monorepo-hybrid", ["apps/web", "apps/web-alias"]),
+  );
+  await assert.rejects(() => verify(dupSymlink), /duplicate/u);
+});
+
+test("profile checks ignore commented next.config export, reject bypassed build/dev scripts, and reject whitespace-only exception reasons", async () => {
+  const commentedExport = await makeRepository("stock-static");
+  await writeFile(
+    join(commentedExport, "next.config.ts"),
+    '// output: "export"\n/* output: "export" */\nexport default {};\n',
+  );
+  assert.ok(
+    (await failingRules(commentedExport)).has("profile-static"),
+    "commented output: export must fail profile-static",
+  );
+
+  const serverCommented = await makeRepository("stock-server");
+  await writeFile(
+    join(serverCommented, "next.config.ts"),
+    '// Do not set output: "export" here.\nexport default {};\n',
+  );
+  assert.equal((await verify(serverCommented)).passed, true);
+
+  for (const [label, buildScript] of [
+    ["echo next build", "echo next build"],
+    ["next build || true", "next build || true"],
+    ["commented next build", "true # next build"],
+    ["early exit before next build", "exit 0 && next build"],
+  ]) {
+    const root = await makeRepository("stock-server");
+    await withPackage(root, (pkg) => {
+      pkg.scripts.build = buildScript;
+    });
+    assert.ok((await failingRules(root)).has("profile-server"), label);
+  }
+
+  for (const [label, change] of [
+    ["echo vite build", (s) => (s.build = "echo vite build")],
+    ["vite build || true", (s) => (s.build = "vite build || true")],
+    ["commented vite dev", (s) => (s.dev = "true # vite")],
+    ["blank test:artifact", (s) => (s["test:artifact"] = "   ")],
+  ]) {
+    const root = await makeRepository("vinext");
+    await withPackage(root, (pkg) => change(pkg.scripts));
+    assert.ok((await failingRules(root)).has("profile-vinext"), label);
+  }
+
+  const blankReason = await makeRepository("stock-server");
+  const value = manifest("stock-server");
+  value.exceptions = [
+    {
+      ruleId: "node-support",
+      reason: "            ",
+      issueUrl: "https://github.com/JovaniPink/fixture/issues/1",
+      reviewAfter: "2026-12-01",
+    },
+  ];
+  await writeJson(join(blankReason, ".github", "nextjs-baseline.json"), value);
+  await assert.rejects(() => verify(blankReason), /reason/u);
+});
+
+test("memoizes shared needs subgraphs in linear time while still rejecting cycles", async () => {
+  const jobCount = 35;
+  const lines = [
+    "name: diamond workflow",
+    "on:",
+    "  pull_request:",
+    "  push:",
+    "  schedule:",
+    '    - cron: "0 1 * * 1"',
+    "permissions:",
+    "  contents: read",
+    "jobs:",
+  ];
+  for (let index = 0; index < jobCount; index += 1) {
+    lines.push(`  step_${index}:`);
+    if (index === 1) {
+      lines.push("    needs: step_0");
+    } else if (index >= 2) {
+      lines.push(`    needs: [step_${index - 1}, step_${index - 2}]`);
+    }
+    if (index === jobCount - 1) {
+      lines.push(
+        "    strategy:",
+        "      matrix:",
+        "        node-version: [22, 24]",
+        "    steps:",
+        "      - uses: actions/checkout@0123456789abcdef0123456789abcdef01234567",
+        "        with:",
+        "          persist-credentials: false",
+        "      - uses: actions/setup-node@0123456789abcdef0123456789abcdef01234567",
+        "        with:",
+        "          node-version: $" + "{{ matrix.node-version }}",
+        "      - run: corepack npm install-scripts ls",
+        "      - run: corepack npm run test-all",
+        "      - run: corepack npm run audit:production",
+        "      - run: corepack npm run audit:dependencies",
+        "      - uses: " + actionReference,
+        "        with:",
+        "          check-latest: $" + "{{ github.event_name == 'schedule' }}",
+      );
+    } else {
+      lines.push("    steps:", "      - run: corepack npm run lint");
+    }
+  }
+  const diamondYaml = lines.join("\n") + "\n";
+
+  // Direct lookup-count verification: 35-job Fibonacci DAG without memoization
+  // would execute > 24 million lookups; with memoization it is bounded by O(V + E).
+  const parsed = { value: "", body: linesWithoutComments(diamondYaml) };
+  const jobEntries = mappingEntries(field(parsed, "jobs"));
+  assert.ok(jobEntries);
+  let lookupCount = 0;
+  const rawMap = new Map(jobEntries.map((entry) => [entry.key, entry]));
+  const countedMap = {
+    has: (key) => rawMap.has(key),
+    get: (key) => {
+      lookupCount += 1;
+      return rawMap.get(key);
+    },
+  };
+  const sharedMemo = new Map();
+  for (const job of jobEntries) {
+    assert.equal(unconditionalNeeds(job, countedMap, new Set(), sharedMemo), true);
+  }
+  assert.ok(
+    lookupCount <= jobCount * 2,
+    `expected linear lookup count <= ${jobCount * 2}, got ${lookupCount}`,
+  );
+
+  // Full end-to-end checkRepository exercises both hasCompleteCiCoverage and hasBaselineWorkflow.
+  const root = await makeRepository("stock-server");
+  await writeFile(join(root, ".github", "workflows", "ci.yml"), diamondYaml);
+  const report = await verify(root);
+  assert.equal(report.passed, true, JSON.stringify(report.failures));
+
+  // Cycles in needs must still fail closed even when memoization is active.
+  const cycleYaml = [
+    "name: cyclic workflow",
+    "on:",
+    "  pull_request:",
+    "  push:",
+    "  schedule:",
+    '    - cron: "0 1 * * 1"',
+    "permissions:",
+    "  contents: read",
+    "jobs:",
+    "  a:",
+    "    needs: b",
+    "    steps:",
+    "      - run: corepack npm run lint",
+    "  b:",
+    "    needs: a",
+    "    strategy:",
+    "      matrix:",
+    "        node-version: [22, 24]",
+    "    steps:",
+    "      - uses: actions/checkout@0123456789abcdef0123456789abcdef01234567",
+    "        with:",
+    "          persist-credentials: false",
+    "      - uses: actions/setup-node@0123456789abcdef0123456789abcdef01234567",
+    "        with:",
+    "          node-version: $" + "{{ matrix.node-version }}",
+    "      - run: corepack npm install-scripts ls",
+    "      - run: corepack npm run test-all",
+    "      - run: corepack npm run audit:production",
+    "      - run: corepack npm run audit:dependencies",
+    "      - uses: " + actionReference,
+    "        with:",
+    "          check-latest: $" + "{{ github.event_name == 'schedule' }}",
+    "",
+  ].join("\n");
+  const cycleRoot = await makeRepository("stock-server");
+  await writeFile(join(cycleRoot, ".github", "workflows", "ci.yml"), cycleYaml);
+  const cycleFailures = await failingRules(cycleRoot);
+  assert.ok(cycleFailures.has("ci-coverage"), "cyclic needs must fail ci-coverage");
+  assert.ok(
+    cycleFailures.has("baseline-workflow"),
+    "cyclic needs must fail baseline-workflow",
+  );
 });
