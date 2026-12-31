@@ -808,12 +808,13 @@ export function hasBaselineWorkflow(text) {
   const jobEntries = mappingEntries(field(workflow, "jobs"));
   if (!jobEntries) return false;
   const jobsByName = new Map(jobEntries.map((job) => [job.key, job]));
+  const needsMemo = new Map();
   return jobEntries.some((job) => {
     if (
       !unconditional(job) ||
       field(job, "permissions") ||
       field(job, "uses") ||
-      !unconditionalNeeds(job, jobsByName)
+      !unconditionalNeeds(job, jobsByName, new Set(), needsMemo)
     )
       return false;
     const steps = items(field(job, "steps"));

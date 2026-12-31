@@ -11,6 +11,12 @@ import {
   fetchLatestDocument,
   validateLatestDocument,
 } from "../check.mjs";
+import {
+  linesWithoutComments,
+  mappingEntries,
+  field,
+  unconditionalNeeds,
+} from "../workflow-coverage.mjs";
 
 const fixtureRoot = new URL("./fixtures/", import.meta.url);
 const actionReference =
@@ -1684,4 +1690,125 @@ test("profile checks ignore commented next.config export, reject bypassed build/
   ];
   await writeJson(join(blankReason, ".github", "nextjs-baseline.json"), value);
   await assert.rejects(() => verify(blankReason), /reason/u);
+});
+
+test("memoizes shared needs subgraphs in linear time while still rejecting cycles", async () => {
+  const jobCount = 35;
+  const lines = [
+    "name: diamond workflow",
+    "on:",
+    "  pull_request:",
+    "  push:",
+    "  schedule:",
+    '    - cron: "0 1 * * 1"',
+    "permissions:",
+    "  contents: read",
+    "jobs:",
+  ];
+  for (let index = 0; index < jobCount; index += 1) {
+    lines.push(`  step_${index}:`);
+    if (index === 1) {
+      lines.push("    needs: step_0");
+    } else if (index >= 2) {
+      lines.push(`    needs: [step_${index - 1}, step_${index - 2}]`);
+    }
+    if (index === jobCount - 1) {
+      lines.push(
+        "    strategy:",
+        "      matrix:",
+        "        node-version: [22, 24]",
+        "    steps:",
+        "      - uses: actions/checkout@0123456789abcdef0123456789abcdef01234567",
+        "        with:",
+        "          persist-credentials: false",
+        "      - uses: actions/setup-node@0123456789abcdef0123456789abcdef01234567",
+        "        with:",
+        "          node-version: $" + "{{ matrix.node-version }}",
+        "      - run: corepack npm install-scripts ls",
+        "      - run: corepack npm run test-all",
+        "      - run: corepack npm run audit:production",
+        "      - run: corepack npm run audit:dependencies",
+        "      - uses: " + actionReference,
+        "        with:",
+        "          check-latest: $" + "{{ github.event_name == 'schedule' }}",
+      );
+    } else {
+      lines.push("    steps:", "      - run: corepack npm run lint");
+    }
+  }
+  const diamondYaml = lines.join("\n") + "\n";
+
+  // Direct lookup-count verification: 35-job Fibonacci DAG without memoization
+  // would execute > 24 million lookups; with memoization it is bounded by O(V + E).
+  const parsed = { value: "", body: linesWithoutComments(diamondYaml) };
+  const jobEntries = mappingEntries(field(parsed, "jobs"));
+  assert.ok(jobEntries);
+  let lookupCount = 0;
+  const rawMap = new Map(jobEntries.map((entry) => [entry.key, entry]));
+  const countedMap = {
+    has: (key) => rawMap.has(key),
+    get: (key) => {
+      lookupCount += 1;
+      return rawMap.get(key);
+    },
+  };
+  const sharedMemo = new Map();
+  for (const job of jobEntries) {
+    assert.equal(unconditionalNeeds(job, countedMap, new Set(), sharedMemo), true);
+  }
+  assert.ok(
+    lookupCount <= jobCount * 2,
+    `expected linear lookup count <= ${jobCount * 2}, got ${lookupCount}`,
+  );
+
+  // Full end-to-end checkRepository exercises both hasCompleteCiCoverage and hasBaselineWorkflow.
+  const root = await makeRepository("stock-server");
+  await writeFile(join(root, ".github", "workflows", "ci.yml"), diamondYaml);
+  const report = await verify(root);
+  assert.equal(report.passed, true, JSON.stringify(report.failures));
+
+  // Cycles in needs must still fail closed even when memoization is active.
+  const cycleYaml = [
+    "name: cyclic workflow",
+    "on:",
+    "  pull_request:",
+    "  push:",
+    "  schedule:",
+    '    - cron: "0 1 * * 1"',
+    "permissions:",
+    "  contents: read",
+    "jobs:",
+    "  a:",
+    "    needs: b",
+    "    steps:",
+    "      - run: corepack npm run lint",
+    "  b:",
+    "    needs: a",
+    "    strategy:",
+    "      matrix:",
+    "        node-version: [22, 24]",
+    "    steps:",
+    "      - uses: actions/checkout@0123456789abcdef0123456789abcdef01234567",
+    "        with:",
+    "          persist-credentials: false",
+    "      - uses: actions/setup-node@0123456789abcdef0123456789abcdef01234567",
+    "        with:",
+    "          node-version: $" + "{{ matrix.node-version }}",
+    "      - run: corepack npm install-scripts ls",
+    "      - run: corepack npm run test-all",
+    "      - run: corepack npm run audit:production",
+    "      - run: corepack npm run audit:dependencies",
+    "      - uses: " + actionReference,
+    "        with:",
+    "          check-latest: $" + "{{ github.event_name == 'schedule' }}",
+    "",
+  ].join("\n");
+  const cycleRoot = await makeRepository("stock-server");
+  await writeFile(join(cycleRoot, ".github", "workflows", "ci.yml"), cycleYaml);
+  const cycleFailures = await failingRules(cycleRoot);
+  assert.ok(cycleFailures.has("ci-coverage"), "cyclic needs must fail ci-coverage");
+  assert.ok(
+    cycleFailures.has("baseline-workflow"),
+    "cyclic needs must fail baseline-workflow",
+  );
 });

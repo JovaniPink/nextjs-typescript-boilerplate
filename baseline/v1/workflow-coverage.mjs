@@ -226,7 +226,12 @@ export function unconditional(block) {
   return !ifField && (!continueField || scalar(continueField) === "false");
 }
 
-export function unconditionalNeeds(job, jobsByName, visiting = new Set()) {
+export function unconditionalNeeds(
+  job,
+  jobsByName,
+  visiting = new Set(),
+  memo = new Map(),
+) {
   const entries = mappingEntries(job);
   if (!entries) return false;
   const needs = entries.find((entry) => entry.key === "needs");
@@ -243,11 +248,20 @@ export function unconditionalNeeds(job, jobsByName, visiting = new Set()) {
     ) {
       return false;
     }
+    if (memo.has(targetName)) {
+      if (!memo.get(targetName)) return false;
+      continue;
+    }
     const targetJob = jobsByName.get(targetName);
-    if (!unconditional(targetJob)) return false;
+    if (!unconditional(targetJob)) {
+      memo.set(targetName, false);
+      return false;
+    }
     visiting.add(targetName);
-    if (!unconditionalNeeds(targetJob, jobsByName, visiting)) return false;
+    const valid = unconditionalNeeds(targetJob, jobsByName, visiting, memo);
     visiting.delete(targetName);
+    memo.set(targetName, valid);
+    if (!valid) return false;
   }
   return true;
 }
@@ -400,12 +414,13 @@ export function hasCompleteCiCoverage(workflows, auditScripts) {
     const jobEntries = mappingEntries(field(workflow, "jobs"));
     if (!jobEntries) continue;
     const jobsByName = new Map(jobEntries.map((job) => [job.key, job]));
+    const needsMemo = new Map();
     for (const job of jobEntries) {
       if (
         !unconditional(job) ||
         !runsInDefaultShell(job) ||
         field(job, "uses") ||
-        !unconditionalNeeds(job, jobsByName)
+        !unconditionalNeeds(job, jobsByName, new Set(), needsMemo)
       ) {
         continue;
       }
